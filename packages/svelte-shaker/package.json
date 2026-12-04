@@ -64,11 +64,11 @@
     "zimmerframe": "^1.1.5"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "@types/picomatch": "4.0.3",
-    "svelte": "^5.57.3",
-    "tsdown": "0.23.4",
-    "vite": "^8.3.5"
+    "svelte": "^5.60.2",
+    "tsdown": "0.23.8",
+    "vite": "^8.4.1"
   },
   "peerDependencies": {
     "svelte": "^5.57.3"
