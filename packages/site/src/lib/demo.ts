@@ -43,7 +43,7 @@ export async function demoStates(): Promise<Record<string, DemoState>> {
         'Button.svelte': BUTTON,
         'Spinner.svelte': SPINNER,
       };
-      const out = await shake(files, true);
+      const out = await shake(files);
       if (out.error) throw new Error(out.error);
       states[stateKey({ danger, loading })] = {
         button: toDemoLines(BUTTON, out.shaken['Button.svelte']!),

@@ -31,8 +31,8 @@
     <div class="track">
       <div class="fill" style:width="{afterFrac * 100}%"></div>
     </div>
-    {#if result.eliminated.bailed.length > 0}
-      <div class="bailed">Left as written: {result.eliminated.bailed.join(', ')}</div>
+    {#if result.bailed.length > 0}
+      <div class="bailed">Left as written: {result.bailed.join(', ')}</div>
     {/if}
   {:else}
     <div class="size-nums"><span class="meta">Compiling…</span></div>

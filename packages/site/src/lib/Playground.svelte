@@ -23,7 +23,7 @@
     clearTimeout(timer);
     timer = setTimeout(async () => {
       const gen = ++latestGen;
-      const out = await shake(snapshot, true);
+      const out = await shake(snapshot);
       if (gen === latestGen) {
         result = out;
         running = false;

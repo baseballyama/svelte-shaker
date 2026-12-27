@@ -1,11 +1,11 @@
 <script lang="ts">
-  let { code, copy = code }: { code: string; copy?: string } = $props();
+  let { code }: { code: string } = $props();
 
   const COPIED_MS = 1500;
   let copied = $state(false);
 
   async function onclick(): Promise<void> {
-    await navigator.clipboard.writeText(copy);
+    await navigator.clipboard.writeText(code);
     copied = true;
     setTimeout(() => (copied = false), COPIED_MS);
   }
