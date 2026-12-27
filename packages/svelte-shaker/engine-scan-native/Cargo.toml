@@ -17,7 +17,7 @@ crate-type = ["cdylib"]
 # so they always move together (a lone napi-derive bump can outrun `napi`).
 napi = { version = "3.16.1", default-features = false, features = ["napi8"] }
 napi-derive = "3.7.0"
-serde = "1.0.229"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order", "unbounded_depth"] }
 rayon = "1.12.0"
 

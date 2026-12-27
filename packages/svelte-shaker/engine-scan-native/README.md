@@ -12,7 +12,8 @@ edges and edits cross the JS boundary. `index.d.ts` documents the calls.
 
 ## Soundness
 
-- `tests/native-full-shake.test.ts` pins the output byte-for-byte to the JS engine.
+- `tests/native-full-shake.test.ts` pins the output byte-for-byte to the JS engine, and
+  `tests/native-link-parity.test.ts` pins `linkGraph` to the JS linker on random graphs.
 - A component rsvelte cannot parse is reported as a parse error, and the caller then uses the
   JS engine for the whole program.
 - Running out of stack would abort the Node process, so a component whose AST nests more than

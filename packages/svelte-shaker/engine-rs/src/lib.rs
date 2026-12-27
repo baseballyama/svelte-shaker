@@ -17,6 +17,7 @@ mod dead_code;
 mod eval;
 // The engine's internal template IR (docs/ARCHITECTURE.md §6.5).
 mod ir;
+pub mod link;
 mod mono;
 mod plan;
 mod props;
