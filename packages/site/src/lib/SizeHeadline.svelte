@@ -19,14 +19,14 @@
   });
 </script>
 
-<div class="size" class:err={!!result?.error}>
+<div class={['size', { err: result?.error }]}>
   {#if result?.error}
     <div class="size-err">{result.error}</div>
   {:else if result}
     <div class="size-nums">
       <span class="from">{formatBytes(result.before.js + result.before.css)}</span>
       <span class="to">{formatBytes(result.after.js + result.after.css)}</span>
-      <span class="pct" class:zero={savedPct === 0}>{savedPct}% smaller</span>
+      <span class={['pct', { zero: savedPct === 0 }]}>{savedPct}% smaller</span>
     </div>
     <div class="track">
       <div class="fill" style:width="{afterFrac * 100}%"></div>

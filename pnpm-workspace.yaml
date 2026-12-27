@@ -20,6 +20,12 @@ minimumReleaseAgeExclude:
   - '@rsvelte/cli-linux-arm64-gnu@0.12.0'
   - '@rsvelte/cli-linux-x64-gnu@0.12.0'
   - '@rsvelte/cli-win32-x64-msvc@0.12.0'
+  - '@rsvelte/rsvelte@0.12.0'
+  - '@rsvelte/rsvelte-darwin-arm64@0.12.0'
+  - '@rsvelte/rsvelte-darwin-x64@0.12.0'
+  - '@rsvelte/rsvelte-linux-arm64-gnu@0.12.0'
+  - '@rsvelte/rsvelte-linux-x64-gnu@0.12.0'
+  - '@rsvelte/rsvelte-win32-x64-msvc@0.12.0'
 
 # Vite 8 pulls lightningcss@^1.32.0 and postcss@^8; a fresh resolve grabs the
 # newest, which trips the minimumReleaseAge supply-chain gate when those were

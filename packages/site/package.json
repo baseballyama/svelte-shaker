@@ -13,10 +13,11 @@
   },
   "devDependencies": {
     "@rsvelte/cli": "0.12.0",
+    "@rsvelte/rsvelte": "0.12.0",
     "@sveltejs/adapter-static": "^3.0.10",
     "@sveltejs/kit": "^2.70.3",
-    "@sveltejs/vite-plugin-svelte": "npm:@rsvelte/vite-plugin-svelte@^0.5.3",
-    "svelte": "^5.57.3",
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "svelte": "5.63.0",
     "svelte-shaker": "workspace:^",
     "typescript": "7.0.2",
     "vite": "^8.3.5"
