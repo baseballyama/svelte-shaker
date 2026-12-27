@@ -63,9 +63,10 @@ pnpm all:check       # typecheck + lint + format:check
 - **Build-only by design.** The engine runs in `vite build`, not dev/HMR
   (whole-program analysis is incompatible with HMR locality). Dev is a
   pass-through.
-- **`entries` must cover the whole app.** It names the roots the component crawl
-  starts from, not a file filter. Prop elimination is only sound if every call
-  site is in scope.
+- **The rehearsal decides, the real build verifies.** The plugin captures the module graph
+  of a first run of the user's own build and shakes against that. Never infer the graph by
+  reading files, and never downgrade a mismatch to a warning: it is what makes the
+  decision sound. See [`docs/REARCHITECTURE.md`](./docs/REARCHITECTURE.md).
 
 ---
 

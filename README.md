@@ -56,10 +56,8 @@ works. Both shake **byte-identically**, so the fallback costs only build time.
 
 ## Usage (Vite)
 
-Add the plugin **before** `svelte()`. By default it runs only in `vite build` —
-dev/HMR is a pass-through (opt into dev shaking with the `dev` option, see
-[Options](#options)). The engine is chosen automatically (native Rust if a binary
-loads, else JS), and every path falls back cleanly (see [Options](#options)).
+Add the plugin **immediately before** `svelte()` (or `sveltekit()`). It runs only in
+`vite build`; dev/HMR is a pass-through.
 
 ```ts
 // vite.config.ts
@@ -68,15 +66,43 @@ import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { shaker } from 'svelte-shaker/vite';
 
 export default defineConfig({
-  plugins: [
-    // `entries` is where the component crawl STARTS, not a file filter. It
-    // must cover EVERY call site in the app, or prop elimination would be
-    // unsound. Defaults to the Vite root.
-    shaker({ entries: ['src'] }),
-    svelte(),
-  ],
+  plugins: [shaker(), svelte()],
 });
 ```
+
+It needs `@sveltejs/vite-plugin-svelte` 7 or later. SvelteKit 2 and 3 both work.
+
+### Your build runs twice
+
+Reading your source files is not enough to know how a component is used: other
+plugins add call sites, generate components and redirect imports. So the plugin
+first **rehearses** your build, with all your plugins, and records the module graph
+it ends with. It decides what to remove from that graph, then the real build runs
+and is checked against it. **If the two differ, the build fails** instead of
+shipping code that was shaken on a wrong assumption.
+
+What follows from that:
+
+- **It takes up to about twice as long.** Use it for release builds.
+- **Plugins with side effects run twice.** Prerendering and SvelteKit adapters do not,
+  but, say, an upload in a server build's `writeBundle` does. When your Vite config is
+  a file, the rehearsal is a separate process with `SVELTE_SHAKER_CAPTURE_FILE` set,
+  so a config can leave such a plugin out:
+
+  ```ts
+  plugins: [shaker(), sveltekit(), !process.env.SVELTE_SHAKER_CAPTURE_FILE && upload()];
+  ```
+
+- **Plugins have to be deterministic** where components are concerned. A changing
+  timestamp in a module is fine; a component that is only sometimes used is not.
+- **Server and client must be built by one command.** Otherwise hydration would meet
+  HTML from a component that was shaken differently. SvelteKit does this already; a
+  hand-written SSR app does it with Vite's `builder` option and `vite build --app`.
+  Building one side alone prints a warning and leaves the app unshaken, except for a
+  client that never hydrates (a plain SPA).
+- **`vite build --watch` is not shaken**, with a warning.
+
+If the rehearsal itself fails, a warning says why and the app is built unshaken.
 
 For plain-Rollup pipelines, wire the shake up yourself with the public engine
 API (`svelte-shaker`) and the file-system helpers in `svelte-shaker/node`. Note
@@ -91,15 +117,7 @@ module); the engine takes an optional `parse` argument if you want to swap it.
 
 ```ts
 shaker({
-  entries: ['src'], // dirs (relative to root) the crawl starts from; they must
-  // hold every .svelte call site in the app. Not a glob, not a filter.
-  preserve: [], // components whose props must never be folded (see below)
-  devOnly: [...], // glob patterns of files that never ship (tests, stories); they
-  // stop counting as call sites. Defaults to tests/mocks/stories; replaces, spread
-  // to extend.
-  exclude: [], // build-output dirs to skip walking (a SvelteKit adapter's `build/`,
-  // a `dist/`). The Vite `build.outDir` is always skipped; add other generated
-  // output here. Not source — see below.
+  preserve: [], // components whose props are kept as written (see below)
   monomorphize: true, // default on; `false` disables it for faster builds,
   // or { maxVariants: 16, minSavings: 0.05 } to tune
   verbose: false, // true = per-file size breakdown after the build
@@ -108,9 +126,6 @@ shaker({
   engine: 'auto', // 'auto' (native Rust if it loads, else JS) | 'js' | 'rust'
   parser: undefined, // JS engine only (native always uses in-process rsvelte);
   // defaults to svelte/compiler; set 'rsvelte' to pin rsvelte instead
-
-  dev: false, // default off: dev is a pass-through. 'incremental' (re-parse only
-  // changed files) | 'coarse' (re-analyze everything) opts in; never monomorphizes
 });
 ```
 
@@ -159,85 +174,19 @@ options that do exist. A typo would otherwise be ignored — and a misspelled
   monomorphize: { maxVariants: 16, minSavings: 0.05 } // e.g. a variant-heavy
   // design system, while skipping specializations that save under 5%
   ```
-- **`dev`** — whether to shake in `vite dev` too. **Off** by default: dev is a
-  pass-through, which is always correct and keeps HMR simple. Opt in with
-  `dev: 'incremental'` — re-parses only the changed files and re-runs the
-  whole-program fixpoint over a long-lived incremental engine (the intended mode)
-  — or `dev: 'coarse'`, which re-analyzes the whole program on every change (the
-  slow but trivially-correct safety valve). Monomorphization is **never** applied
-  in dev; only the always-on passes (unused-prop fold / constant fold / value-set
-  narrowing) run.
-- **`preserve`** — keep a component's **prop interface** exactly as written, because
-  something the shake can't see passes props to it. What is preserved is the props,
-  **not** the file's presence in the bundle: this is unrelated to Rollup/Vite's
-  `external`, and it never keeps a file out of the bundle or out of the analysis.
+- **`preserve`** — keep a component's **prop interface** exactly as written. Each entry
+  is a root-relative or absolute path naming a component file (with its extension) or a
+  directory of them; it is a path prefix, not a glob.
 
-  You need it when the consumer lives outside the `.svelte` graph and the shaker
-  can't observe the call site — a `mount()` behind a **non-literal** dynamic
-  `import(expr)`, or a module outside the `entries` roots. Consumers reached by a
-  static import, `export … from`, or a **literal** `import('./X.svelte')` are found
-  by the plugin's own scan of your non-`.svelte` modules, so a plain
-  `mount(Component, { props })` is already handled for you.
+  The shake sees every module of the build, including `node_modules` and virtual ones,
+  so nothing needs this to be shaken correctly. It is an escape hatch, for keeping a
+  component intact while you find out whether a problem comes from the shaker. The
+  component's own call sites still count toward its children, and over-listing is always
+  safe. An entry that matches no component is reported as a warning.
 
-  Each entry is a root-relative or absolute path naming a component file (with its
-  `.svelte` extension) or a directory of them (same path-prefix basis as `entries`).
-  The file stays fully analyzed and its own call sites still count toward its
-  children — only that component's own prop folding is turned off. It is not a
-  scan-exclusion filter.
-
-  **When in doubt, list it.** Unlike `entries`, over-listing errs safe: a component
-  preserved without needing it is just shaken less, never wrongly.
-
-  The build **warns** (with the file path) about any module the scan couldn't
-  parse — so a mounted component isn't silently left unprotected — and about
-  `preserve` entries that matched no component.
-- **`devOnly`** — glob patterns (matched with
-  [`picomatch`](https://github.com/micromatch/picomatch) against each file's path
-  relative to the Vite root) naming files that **never ship in the production
-  bundle** — colocated tests, mocks, Storybook stories. A matched file **stops
-  counting as a component consumer** in **both directory scans** (the `.svelte` seed
-  scan and the non-`.svelte` escape scan), so a `Foo.test.svelte` or a
-  `Button.test.ts` can no longer pessimize the shake. It defaults to:
-
-  ```ts
-  // the built-in default (import DEFAULT_DEV_ONLY to extend it)
-  devOnly: ['**/*.test.*', '**/*.spec.*', '**/__tests__/**', '**/__mocks__/**', '**/*.stories.*'];
-  ```
-
-  Passing `devOnly` **replaces** this list (predictable semantics) — spread it to
-  extend: `devOnly: [...DEFAULT_DEV_ONLY, 'src/dev/**']` (import `DEFAULT_DEV_ONLY`
-  from `svelte-shaker/vite`). Pass `devOnly: []` to count every file (the pre-`devOnly`
-  behavior).
-
-  **List only files that never ship.** A matched file isn't excluded from the shake —
-  one the app actually imports is still crawled and shaken; it just stops _counting_
-  as a call site. So a file that really ships but matches a pattern (a `+page.svelte`
-  under a route dir named `__tests__`) has its distinct prop values stop blocking
-  folds, the same failure mode as leaving it out of `entries` — which is why the
-  defaults are narrow. See
-  [`docs/ARCHITECTURE.md` §8.1.1](./docs/ARCHITECTURE.md)
-  for the full argument.
-- **`exclude`** — directories the scans must **not walk at all**: a compiled,
-  generated tree that is **not source**. Each entry is a Vite-root-relative or
-  absolute path naming a directory, matched on a plain path-prefix basis (like
-  `entries`, no glob). The resolved Vite **`build.outDir` is always excluded
-  automatically** — it is the destination the build overwrites, so it holds no
-  source the app depends on. Use this option for output dirs the plugin can't infer,
-  most importantly a **SvelteKit adapter's `build/`** (adapter-static): it sits
-  _outside_ `build.outDir`, and left unpruned the escape scan parses megabytes of
-  minified output looking for call sites it can never contain, which can dominate
-  the crawl.
-
-  ```ts
-  shaker({ entries: ['.'], exclude: ['build'] }); // skip adapter-static output
-  ```
-
-  Distinct from `devOnly`: that marks non-shipping **source** files (tests, stories)
-  by glob; `exclude` prunes whole generated-**output** directories that are not
-  source at all. Like `entries`, **over-listing errs unsafe** — a pruned directory's
-  call sites stop counting, exactly as if it were outside the crawl — so name **only
-  generated output, never source**. That is why there is no default beyond the
-  always-safe `build.outDir`.
+Upgrading from 0.18: `entries`, `devOnly`, `exclude` and `dev` are gone, and setting one
+fails the build. The first three described which files to scan, and nothing is scanned
+any more; delete them.
 
 ## What it removes
 
@@ -261,8 +210,10 @@ The whole point is to **never change observable behavior**.
   actually passes.
 - **Conservative bail** — anything unprovable is left as-is. Whole-component:
   `<svelte:options accessors />` / `customElement`, components that escape as a
-  value, or are imported through a barrel (call sites not enumerable). Per-prop:
+  value (`mount(Component)`, a dynamic `import()`, an entry point). Per-prop:
   spread, callee `...rest`, `bind:`, shadowing, `{@debug}`.
+- **Checked on every build** — the real build must match the graph the decision was made
+  on, or it fails ([details](#your-build-runs-twice)).
 - **Side effects preserved** — an attribute or value is only removed when it is
   provably pure and unused.
 - **Whole-program fixpoint** — call sites inside deleted branches don't count
@@ -274,20 +225,9 @@ The whole point is to **never change observable behavior**.
   scope.
 - **Needs `.svelte` source** — libraries shipping compiled JS pass through
   unshaken; distribute via `svelte-package`.
-- **Build-first** — whole-program analysis is incompatible with dev/HMR locality,
-  so dev is a pass-through by default; opt into incremental dev shaking with the
-  `dev` option.
-- **`entries` must cover the whole app** — the crawl starts there, and every
-  `.svelte` file it finds is a call-site source. A call site outside those roots
-  is invisible, so narrowing `entries` does not shake less, it shakes _wrongly_.
-  (Components reached _from_ the roots — including library ones in `node_modules`
-  — are crawled and shaken without being listed.) Call sites in `.ts`/`.js`
-  modules under the roots (e.g. `mount(Component, { props })`) are scanned and the
-  component's props are kept automatically; a **non-literal** dynamic `import(expr)`
-  can't be followed, so reach for `preserve` there. That scan covers modules
-  **under the `entries` roots only** — a library that mounts its own component
-  from its own bundled `.js`/`.ts` inside `node_modules` is not scanned, so list
-  it in `preserve` (with its resolved path) if you hit that.
+- **Production builds only** — a dev server never has the whole program, so dev is a
+  pass-through.
+- **Web workers and service workers** are separate builds and are not shaken.
 
 See [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) for the full design and
 implementation status.

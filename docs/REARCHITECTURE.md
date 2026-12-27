@@ -1,6 +1,6 @@
-# 再設計案：予行ビルド方式（Capture → Analyze → Apply）
+# 再設計：予行ビルド方式（Capture → Analyze → Apply）
 
-> 状態：**提案**（未実装）。採用時に [`ARCHITECTURE.md`](./ARCHITECTURE.md) §4.2 / §5 / §6 / §8.1 を置き換える。
+> 状態：§9 の手順 1・2（Capture / Apply / Verify）は**実装済み**。Rust への一本化と lint は未着手。
 > 検証環境：vite 8.4.6（rolldown 1.6.0）/ @sveltejs/kit 3.7.0 と 2.70.4 / svelte 5.63.0、および本リポジトリの lockfile（vite 8.3.5）。
 
 ## 1. 結論
@@ -13,11 +13,11 @@
 5. **本番ビルドで予行との一致を検査する。** 前提が崩れたら、壊れた出力を出さずにビルドを失敗させる（§4.4）。
 6. **予行で得たグラフはファイルに残し、ESLint もそれを読む。** lint 専用のクロールは持たない（§7）。
 
-## 2. 現方式の穴（再現済み）
+## 2. ファイル走査方式の穴
 
 「`Widget` に `p={true}` を渡す箇所が、クロールから見えない場所にある」最小アプリを `vite build` した結果。
 
-| ケース | 現行 0.18.2 | 試作 |
+| ケース | 0.18.2 | 予行ビルド方式 |
 | --- | --- | --- |
 | `.svx` など `.svelte` 以外の拡張子 | **壊れる** | 健全 |
 | 他プラグインの `transform` が呼び出しを挿入 | **壊れる** | 健全 |
@@ -30,7 +30,11 @@
 | 仮想アイコンコンポーネント（`~icons/*`） | 全体の shake を中止 | 畳める |
 | アプリ内 barrel 経由の利用 | 畳めない | 畳める |
 
-「壊れる」は、必要な `{#if p}` の中身が警告なしに消えることを指す。
+「壊れる」は、必要な `{#if p}` の中身が警告なしに消えることを指す。いずれも `tests/call-graph.test.ts` で固定した。
+
+このほかに `<svelte:self>`、`<script module>` での import、re-export された名前空間のメンバー
+（`import { Dialog }` の `<Dialog.Root/>`）、コンポーネント内の `import.meta.glob`、特殊化したコンポーネントの
+CSS の消失も見つかり、同じテストで塞いだ。
 
 ## 3. rolldown を組み込まない理由
 
@@ -69,21 +73,8 @@ rolldown の JS プラグインにも Rust プラグインにもない。
 
 ### 4.1 Capture
 
-```ts
-interface CapturedGraph {
-  environments: Array<{
-    name: string; // 'client' | 'ssr' | …
-    entries: ModuleId[];
-    modules: Array<{
-      id: ModuleId;
-      kind: 'svelte' | 'js';
-      code: string; // svelte: コンパイル直前のソース / js: 全 transform 後のコード
-      resolved: Array<[specifier: string, target: ModuleId | null]>;
-      live: boolean; // tree-shaking 後も出力に残ったか
-    }>;
-  }>;
-}
-```
+データの形は `src/graph.ts` を正とする。JS モジュールはコードを持ち回らず、import・re-export・値としての利用を
+抜き出した facts とハッシュだけを記録する。
 
 - **`.svelte` のソースは `vite-plugin-svelte:compile` の直前で取る。** preprocess や他プラグインの変換を反映し、
   かつコンパイル前である唯一の地点。`enforce` なしのプラグインを svelte プラグインより前に置く。間に別の
@@ -94,6 +85,7 @@ interface CapturedGraph {
 - **`live` は予行の `generateBundle` で取る**（`chunk.modules[id].renderedLength > 0`）。barrel が読み込んだだけの
   未使用コンポーネントを数えずに済む。bits-ui を使う Kit アプリでは対象が 237 個から 20 個に減り、
   「未使用の兄弟コンポーネントだけが `p` を渡す」ケースは `live` がある場合だけ畳めた。
+- **解析できないものは `facts: null` として記録する。** そのモジュールが import するものはすべて escape になる。
 - 最後の環境の `generateBundle` で記録を書き出し、子プロセスを終了する。安定 API だけで済む。
   rolldown の `scan()` は experimental なうえ、`live` が取れない。
 
@@ -110,7 +102,7 @@ interface CapturedGraph {
 | --- | --- | --- |
 | Kit 3 + adapter-node | 子プロセス | 成功（SSR HTML が shake なしと一致、Verify 違反 0） |
 | Kit 2 + adapter-static | 子プロセス。入れ子の `vite.build()` も同じ子の中で記録される | 成功（同上） |
-| 設定をシリアライズできない `vite.build()` | 同一プロセスで 1 環境を予行 | §2 の表で成功 |
+| 設定をシリアライズできない（プラグインを inline で渡す）場合 | 同一プロセスで各環境を予行。Kit など独自に `buildApp` を持つものは shake せず警告 | テストで固定 |
 
 **SvelteKit は単純な事前スキャンでは扱えない。** Kit 2 / 3 とも、client ビルドの入力は SSR ビルドの出力を実行して
 解析した結果から生成される。そのため Kit 自身のビルド手順をそのまま進め、client の `generateBundle` で止める。
@@ -121,10 +113,13 @@ prerender と adapter はその後なので、二重に走らない。予行の�
 - 予行スクリプトは実ファイルにする。`node --input-type=module -e` で起動すると、Kit が fork する解析プロセスに
   フラグが引き継がれて落ちる。
 - SSR 出力の解析は 2 回走る。サーバーモジュールのトップレベルに副作用があれば 2 回実行される。
-- 全ページが `csr = false` だと Kit は client ビルドを省くため、上の停止位置に到達しない。放置すると子の中で
-  prerender と adapter まで進む。SSR の記録だけで止める分岐が必要（**未実装**）。
+- 全ページが `csr = false` だと Kit は client ビルドを省く。その場合は adapter のフックを差し替えて止める。
+  prerender は 2 回走る。
+- **server だけ、または hydrate する client だけのビルドは shake しない。** もう一方と同じ計画を共有できず、
+  hydration が壊れるためである。
+- 予行が失敗したら、警告して shake せずに本番へ進む。本当のエラーなら本番でも出る。
 
-### 4.3 解析（Rust）
+### 4.3 解析
 
 **閉世界性。** バンドルされたコンポーネントに到達できるのは、同じグラフ内のモジュールか entry の利用者だけで
 ある。したがって次の規則で、見えない利用者を手で宣言させる必要がなくなる。
@@ -150,13 +145,12 @@ fixpoint、値集合、dead-span、CSS、mono の**アルゴリズムは現行�
 本番ビルドで次を検査し、違反したら**ビルドを失敗させる**（決定済み）。警告だけで続行すると、shake が効いていない
 ことに気づけないため、設定での緩和は設けない。
 
-1. `.svelte` のソースが予行時と一致する。
-2. 予行で見ていないコンポーネントが現れない（自分が作った variant を除く）。
-3. JS からコンポーネントへの参照が、予行時の部分集合である。
-4. 予行で `live` でなかったモジュールが出力に現れない。
+1. `.svelte` のソースが予行時と一致し、予行で見ていないコンポーネントが現れない（`transform`）。
+2. 特殊化したコンポーネントが、元のコンポーネントにない import を持たない（`buildEnd`）。
+3. 本番のグラフを link し直した結果が、環境ごとに予行の部分集合である。すなわち、出力に残るコンポーネント、
+   タグとコンポーネントの対応、escape のどれも増えていない（`generateBundle`、`graphRegressions`）。
 
-非決定的なプラグインや、想定外のフレームワークへの安全網になる。試作では 1・2・4 を実装し、Kit 2 / 3 の
-ssr / client とも違反 0 だった。3 は未実装。
+JS モジュールの内容が変わっただけでは失敗しない。ビルド時刻の埋め込みなどは正当だからである。
 
 ## 5. Rust エンジン
 
@@ -181,14 +175,14 @@ fallback と playground（現在 TS エンジンをブラウザで実行）の�
 | 現在 | 新設計 |
 | --- | --- |
 | `entries` / `exclude` / `devOnly` | 廃止。グラフが範囲を決める |
-| `preserve` | 廃止。escape が自動で決まる |
+| `preserve` | 当面維持。escape は自動で決まるので、問題の切り分け用 |
 | `engine` / `parser` | 廃止。エンジンは 1 つ |
 | `dev` | 廃止（決定済み）。dev には全体グラフがない |
 | `monomorphize` / `verbose` | 維持 |
 | `svelteShaker(entries, resolve, readFile)` | `CapturedGraph` を受ける 1 関数に統一 |
 | `svelte-shaker/node`（FS 走査） | 廃止し、`svelte-shaker/lint` を新設（§7） |
 
-既存の設定は throw するようになるため破壊的変更であり、changeset と移行メッセージが必要。
+`engine` / `parser` は手順 5 まで維持する。既存の設定は throw するようになるため破壊的変更であり、changeset と移行メッセージが必要。
 
 外部の利用者として、Bun 製フレームワーク [mochi](https://github.com/khromov/mochi) が `svelteShaker` と
 `svelte-shaker/node` を直接使っている。`CapturedGraph` は bundler に依存しない形なので、Bun のグラフから組み立てて
@@ -200,7 +194,7 @@ fallback と playground（現在 TS エンジンをブラウザで実行）の�
 （[#1557](https://github.com/sveltejs/eslint-plugin-svelte/pull/1557)）は一度 close されており、公開済みルールとの互換は
 考えなくてよい。
 
-**方針**：lint は自分でグラフを作らず、予行が残した `node_modules/.cache/svelte-shaker/graph.json` を読む。shake と
+**方針**：lint は自分でグラフを作らず、予行が残した グラフのファイル（置き場所は `cacheDir/svelte-shaker`。現在は読み込み後に消しており、残すのは手順 4） を読む。shake と
 lint が同じ事実を見るので、判定が食い違わない。
 
 ```
@@ -260,9 +254,9 @@ Kit 2 アプリの記録でも、アプリ内の未使用 prop だけを正し�
 
 各段階で既存テストを通し、単独で出荷できる状態を保つ。
 
-1. **穴の固定**：§2 の 8 ケースを failing test として追加する。
+1. **穴の固定**：§2 のケースをテストとして追加する。**実装済み**。
 2. **Capture と Verify**：JS Shell を差し替え、記録したグラフを**現エンジン**へ渡す。穴はここで塞がる。
-   Kit 2 / 3 の実アプリを CI に加える。
+   **実装済み**。Kit 2 / 3 の実アプリでは手元で確認した。CI への追加は未着手。
 3. **`link` の Rust 化**：barrel 追跡と escape 判定を移し、`CapturedGraph` を受ける API にする。
 4. **lint**：`svelte-shaker capture` と `svelte-shaker/lint` を追加し、`svelte-shaker/node` を廃止する。
 5. **TS エンジンの削除**：WASM fallback を用意し、C のテストを移し、旧オプションを廃止する。
@@ -277,9 +271,9 @@ Kit 2 アプリの記録でも、アプリ内の未使用 prop だけを正し�
 | ビルド時間 | Kit の小アプリで CPU 時間が 8.8 秒から 15.6 秒（約 1.8 倍）。高負荷のマシンで、同一プロセス版を 1 回測定。子プロセス版は設定の読み直し分が加わる | Svelte の compile 結果を、ソースが不変のファイルについて本番で再利用（効果は未測定） |
 | プラグインの再実行 | 設定と全プラグインが別プロセスでもう一度動く。外部 API を呼ぶ、ファイルを生成するなどの副作用は 2 回起きる | 環境変数で予行中と判別できるようにし、文書化する |
 | 予行の停止位置 | 全環境を記録し終えた時点は、フレームワークごとに異なる | Kit 2 / 3 は明示対応。未知のものは、予行していない環境が現れたら失敗させる |
-| `vite.build()` の複数環境 | SSR と client を別プロセスでビルドする構成では和集合を作れない | 要設計。グラフをファイル経由で共有するか、hydration に関わる shake を止める |
+| SSR と client を別コマンドでビルドする構成 | 和集合を作れない | shake せず警告し、`vite build --app` を案内する |
 | service worker / web worker | 別のグラフとしてビルドされる | shake せず素通し |
-| `--watch` | 未検証 | 初期は毎回予行する |
+| `--watch` | グラフが変わり続ける | shake せず警告する |
 
 ## 11. 決定事項
 

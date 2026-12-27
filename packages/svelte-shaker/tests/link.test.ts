@@ -147,6 +147,14 @@ describe('uses that escape a component', () => {
     'a dynamic import in markup': {
       '/A.svelte': `{#await import('./C.svelte') then m}<m.default/>{/await}`,
     },
+    // The bundler lists a module's links without saying what each is for, so a tag that
+    // accounts for one must not hide another use of the same component.
+    'a dynamic import next to a plain tag': {
+      '/A.svelte': script(`import C from './C.svelte'; const p = import('./C.svelte')`, '<C/>'),
+    },
+    'a dynamic import next to an unused static one in JS': {
+      '/m': `import C from './C.svelte'; export const load = () => import('./C.svelte')`,
+    },
     'an import in <script module>': {
       '/A.svelte': `<script module>import C from './C.svelte'</script><C/>`,
     },
@@ -211,6 +219,15 @@ describe('what does not escape a component', () => {
   for (const [name, sources] of Object.entries(cases)) {
     it(name, () => expect(escapedIn({ '/C.svelte': C, ...sources })).not.toContain('/C.svelte'));
   }
+
+  it('a default that export * does not forward', () => {
+    const sources = {
+      '/A.svelte': script(`import X from './ui'`, '<X/>'),
+      '/ui': `export * from './C.svelte'`,
+      '/C.svelte': C,
+    };
+    expect(edgesIn(sources)).toEqual([]);
+  });
 
   it('a name the barrel declares itself, over the same one behind export *', () => {
     const sources = {

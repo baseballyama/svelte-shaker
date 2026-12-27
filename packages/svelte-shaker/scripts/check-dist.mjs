@@ -5,9 +5,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
 const DIST = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
-const MAX_DIST_BYTES = 110_000;
-const MAX_JS_BYTES = 61_000;
-const MAX_JS_GZIP_BYTES = 20_000;
+const MAX_DIST_BYTES = 116_000;
+const MAX_JS_BYTES = 76_000;
+const MAX_JS_GZIP_BYTES = 24_500;
 
 /**
  * @param {string} dir
@@ -60,7 +60,7 @@ const expectedExports = {
     'fsReadFile',
     'fsResolve',
   ],
-  'vite.js': ['DEFAULT_DEV_ONLY', 'shaker'],
+  'vite.js': ['shaker'],
 };
 
 for (const [entry, expected] of Object.entries(expectedExports)) {
