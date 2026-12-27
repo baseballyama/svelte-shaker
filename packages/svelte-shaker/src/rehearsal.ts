@@ -9,9 +9,9 @@
  * runs in this one.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { InlineConfig, ResolvedConfig } from 'vite';
 import type { CapturedEnvironment, CapturedGraph } from './graph.js';
@@ -69,16 +69,17 @@ function resolveVite(root: string): string {
   return pathToFileURL(resolve('vite', { paths: [root, process.cwd()] })).href;
 }
 
-let rehearsals = 0;
-
 export async function rehearseInChild(
   config: ResolvedConfig,
   inlineConfig: string,
   target: RehearsalTarget,
 ): Promise<CapturedGraph> {
-  const base = join(config.cacheDir, 'svelte-shaker', `${process.pid}-${rehearsals++}`);
-  const [script, output] = [`${base}.mjs`, `${base}.json`];
-  mkdirSync(dirname(base), { recursive: true });
+  const parent = join(config.cacheDir, 'svelte-shaker');
+  mkdirSync(parent, { recursive: true });
+  // Unique on disk: a counter would not be, since concurrent builds of one process can
+  // each have loaded this module anew.
+  const dir = mkdtempSync(join(parent, 'rehearsal-'));
+  const [script, output] = [join(dir, 'build.mjs'), join(dir, 'graph.json')];
   const input = JSON.stringify([
     resolveVite(config.root),
     JSON.parse(inlineConfig),
@@ -109,8 +110,7 @@ export async function rehearseInChild(
     }
     return JSON.parse(readFileSync(output, 'utf-8')) as CapturedGraph;
   } finally {
-    rmSync(script, { force: true });
-    rmSync(output, { force: true });
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 

@@ -361,6 +361,31 @@ export default {
     });
   });
 
+  // Each build loads the config, and with it the plugin's modules, anew.
+  it('is not mixed up with that of a concurrent build', async ({ expect }) => {
+    const files = {
+      ...MOUNT,
+      'vite.config.ts': `import * as fs from 'node:fs';\nconst output = process.env.SVELTE_SHAKER_CAPTURE_FILE;\nif (output) fs.appendFileSync(new URL('./outputs.txt', import.meta.url), output + '\\n');\n${config()}`,
+      'Other.svelte': `<script>\n  import Widget from './Widget.svelte';\n</script>\n<Widget mode="on"/>`,
+      'other.ts': MOUNT['client.ts']!.replace('App.svelte', 'Other.svelte'),
+    };
+    await withApp(files, async (root) => {
+      const shaken = async (name: string): Promise<string> => {
+        const rollupOptions = { input: join(root, `${name}.ts`) };
+        await build({ root, build: { outDir: name, rollupOptions } });
+        return readFileSync(join(root, name, 'entry.js'), 'utf-8');
+      };
+      const [app, other] = await Promise.all([shaken('client'), shaken('other')]);
+      expect(app).toContain('WIDGET-OFF');
+      expect(app).not.toContain('WIDGET-ON');
+      expect(other).toContain('WIDGET-ON');
+      expect(other).not.toContain('WIDGET-OFF');
+      // Whether a shared file does harm depends on timing; that it is shared does not.
+      const outputs = readFileSync(join(root, 'outputs.txt'), 'utf-8').trim().split('\n');
+      expect(new Set(outputs).size).toBe(2);
+    });
+  });
+
   it('sees the command line of the real build', async ({ expect }) => {
     const files = {
       ...MOUNT,
