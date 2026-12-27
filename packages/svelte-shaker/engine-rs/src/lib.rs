@@ -15,9 +15,8 @@ mod ast;
 mod css;
 mod dead_code;
 mod eval;
-// The engine's internal template IR (docs/ARCHITECTURE.md §6.5). `pub` so the native
-// crate can drive the IR-walk vs Value-walk parity pin through a napi shim.
-pub mod ir;
+// The engine's internal template IR (docs/ARCHITECTURE.md §6.5).
+mod ir;
 mod mono;
 mod plan;
 mod props;
@@ -34,10 +33,6 @@ use crate::reverse::*;
 use crate::shake::*;
 use crate::transform::MagicEdit;
 use crate::unread::collect_unread;
-
-// Preserve the crate-root path the native (napi) scanner links against
-// (`svelte_shaker_engine::find_never_passed_props`).
-pub use crate::plan::find_never_passed_props;
 
 // The native (napi) engine drives the whole-program shake through the
 // environment-free `shake_program_with_mono_value` core below; it builds the mono

@@ -72,12 +72,8 @@ export function tryLoadRsvelteParser(): Parse | null {
 }
 
 /**
- * Build the rsvelte-backed {@link OwnSize} for the JS/WASM engines, or `null` if
- * `@rsvelte/compiler` can't be loaded/initialized. The native engine computes the
- * SAME proxy in-process (`session::own_size` over the pinned rsvelte crate), so all
- * three engines' monomorphization gates decide byte-for-byte alike (parity is
- * test-gated). `name` is passed as the component id — its exact string is immaterial
- * to the SIZE as long as every engine passes the same one, which they do.
+ * Build the rsvelte-backed {@link OwnSize} for the JS engine, or `null` if
+ * `@rsvelte/compiler` can't be loaded/initialized.
  */
 export function tryLoadRsvelteOwnSize(): OwnSize | null {
   let compiler: RsvelteCompiler;

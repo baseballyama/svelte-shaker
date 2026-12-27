@@ -713,12 +713,11 @@ _「コンポーネントを JS の liveness モデルに落として到達可�
   `svelteShakerWithMono` は `{ enabled: true }` で有効化（既定 OFF）。
 - **Rust エンジン（ネイティブ chatty）** ✅：エンジンコア `engine-rs`（環境非依存、Value(JSON) AST を
   消費、`shake_program_with_mono_value`）を napi フロントエンド `engine-scan-native` が rlib として
-  リンクして駆動する（§6.4 / §6.5）。常駐 `ShakeSession`（`parse` / `parseMore` / `shake`）で AST を
+  リンクして駆動する（§6.4 / §6.5）。常駐 `ShakeSession`（`parse` / `shake`）で AST を
   境界に通さず edits だけ返す
   （`src/native-engine.ts` の `shakeInputNative` が駆動し、`vite.ts` が `auto`/`rust` で選択）。
   per-file の build_model / fixpoint(plans・usage・owner-env) / dead-span(IR) / reverse / phase1 /
-  parse+serialize は rayon で並列化。両エンジン byte 一致（`tests/{native-engine,native-full-shake,
-  native-parse-files,ir-parity}.test.ts`）。
+  parse+serialize は rayon で並列化。両エンジン byte 一致（`tests/{native-engine,native-full-shake}.test.ts`）。
 - **ネイティブエンジンの配布** ✅：`.github/workflows/prebuild-native-scanner.yml` が
   `svelte-shaker-engine-scan-native` を darwin-x64/darwin-arm64/linux-x64/linux-arm64/win32-x64 の
   per-platform prebuilt `.node`（`@napi-rs/cli`）としてビルドし、単一パッケージに全バイナリを同梱して npm

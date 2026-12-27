@@ -17,7 +17,6 @@ on:
       - 'packages/svelte-shaker/engine-rs/**'
       - 'packages/svelte-shaker/engine-scan-native/**'
       - 'packages/svelte-shaker/tests/native-*.test.ts'
-      - 'packages/svelte-shaker/tests/ir-parity.test.ts'
       - 'packages/svelte-shaker/tests/vite.test.ts'
       - 'packages/svelte-shaker/tests/module-callsite-vite.test.ts'
       - 'packages/svelte-shaker/tests/native-addon.ts'
@@ -27,7 +26,6 @@ on:
       - 'packages/svelte-shaker/engine-rs/**'
       - 'packages/svelte-shaker/engine-scan-native/**'
       - 'packages/svelte-shaker/tests/native-*.test.ts'
-      - 'packages/svelte-shaker/tests/ir-parity.test.ts'
       - 'packages/svelte-shaker/tests/vite.test.ts'
       - 'packages/svelte-shaker/tests/module-callsite-vite.test.ts'
       - 'packages/svelte-shaker/tests/native-addon.ts'
@@ -64,6 +62,10 @@ jobs:
         working-directory: packages/svelte-shaker/engine-scan-native
         run: node scripts/check-binary-size.cjs
 
+      - name: Test native addon
+        working-directory: packages/svelte-shaker/engine-scan-native
+        run: cargo test --release
+
       # The engine core's own unit tests run standalone (no rsvelte dep here).
       - name: Test engine core
         working-directory: packages/svelte-shaker/engine-rs
@@ -85,7 +87,7 @@ jobs:
         working-directory: packages/svelte-shaker
         run: >
           node -e "const a=require('./engine-scan-native/index.cjs');
-          if(typeof a.ShakeSession!=='function'||typeof a.parseFiles!=='function'){
+          if(typeof a.ShakeSession!=='function'){
           console.error('native addon failed to load — the byte-identity tests would skip green');
           process.exit(1);}"
       - name: Native byte-identity tests
@@ -94,7 +96,5 @@ jobs:
           pnpm exec vitest run
           tests/native-engine.test.ts
           tests/native-full-shake.test.ts
-          tests/native-parse-files.test.ts
-          tests/ir-parity.test.ts
           tests/vite.test.ts
           tests/module-callsite-vite.test.ts

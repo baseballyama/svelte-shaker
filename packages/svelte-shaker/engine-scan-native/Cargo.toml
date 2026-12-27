@@ -3,7 +3,7 @@ name = "svelte-shaker-engine-scan-native"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "Native (napi) prop-scanner for svelte-shaker: parses with rsvelte and runs the validated never-passed-props engine without crossing a JSON AST boundary."
+description = "Native (napi) engine for svelte-shaker: parses with rsvelte and runs the whole-program shake without crossing a JSON AST boundary."
 
 [lib]
 crate-type = ["cdylib"]
@@ -17,32 +17,18 @@ crate-type = ["cdylib"]
 # so they always move together (a lone napi-derive bump can outrun `napi`).
 napi = { version = "3.16.1", default-features = false, features = ["napi8"] }
 napi-derive = "3.7.0"
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde = "1.0.229"
+serde_json = { version = "1.0.154", features = ["preserve_order", "unbounded_depth"] }
 rayon = "1.12.0"
 
-# rsvelte, used for BOTH parsing AND the monomorphization size proxy
-# (`session::own_size` calls `rsvelte_core::compiler::compile` with client codegen —
-# the same output `@rsvelte/compiler`'s `compile_client` produces), so the native gate
-# never calls back into a JS compiler. `default-features = false` deliberately drops
-# rsvelte's `native` feature (jemalloc / mimalloc global allocators) so this cdylib
-# keeps the host/napi allocator; the client codegen path is not feature-gated, so it
-# needs no extra deps.
-#
-# SIZE-PROXY PARITY: the gate must decide identically across the TS and native
-# engines — the JS engines compute the proxy from `@rsvelte/compiler` (0.12.6) while
-# native computes it from THIS crate, so their client codegen must agree byte-for-byte.
-# This is exactly the `@rsvelte/compiler@0.12.6` release tag (every rsvelte
-# submodule is `update = none`, so the tag builds as a git dependency as-is), and
-# the corpus-wide differential tests enforce output parity. rsvelte is public, so
-# cargo fetches it with no credentials. For local dev against a side-by-side checkout,
-# override with a `[patch]` in a local `.cargo/config.toml` (uncommitted) pointing
-# `rsvelte_core` at the path.
-rsvelte_core = { git = "https://github.com/baseballyama/rsvelte", rev = "15cf08779e36a8f7fbef369085c3dcab116ca9aa", default-features = false }
+# rsvelte, used for BOTH parsing AND the monomorphization size proxy (`session::own_size`),
+# so the native gate never calls back into a JS compiler. Its crates are not on crates.io;
+# rsvelte is public, so cargo fetches it with no credentials. For local dev against a
+# side-by-side checkout, override with a `[patch]` in a local `.cargo/config.toml`
+# (uncommitted) pointing `rsvelte_svelte_compile` at the path.
+rsvelte_svelte_compile = { git = "https://github.com/baseballyama/rsvelte", rev = "741917888318756c423a7439e4f934da4d1c2539" }
 
-# The Value-based analysis engine, reused verbatim (rlib): its
-# `find_never_passed_props` is pinned byte-for-byte to the JS engine by the
-# `native-never-passed` differential test, so the native path inherits that
-# soundness for free.
+# The analysis and transform core (rlib).
 svelte-shaker-engine = { path = "../engine-rs" }
 
 [build-dependencies]
@@ -56,23 +42,3 @@ strip = "symbols"
 # The napi methods intentionally catch parser/compiler panics and turn them into
 # JavaScript errors or safe fallbacks. `abort` would make those guards ineffective.
 panic = "unwind"
-
-# rsvelte 0.12 uses oxc_formatter from git while its other oxc dependencies name
-# crates.io releases. Cargo does not propagate a dependency's root `[patch]` table,
-# so repeat rsvelte's release patch here to keep every oxc AST type from the same
-# source revision.
-[patch.crates-io]
-oxc_allocator = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }
-oxc_parser = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }
-oxc_ast = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }
-oxc_ast_macros = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }
-oxc_ast_visit = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }
-oxc_span = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }
-oxc_diagnostics = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }
-oxc_codegen = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }
-oxc_syntax = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }
-oxc_semantic = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }
-oxc_regular_expression = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }
-oxc_ecmascript = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }
-oxc_str = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }
-oxc_data_structures = { git = "https://github.com/oxc-project/oxc", rev = "60fa13878c3808413268c462ddadbceaf71c38bb" }

@@ -22,7 +22,6 @@ describe('native addon compatibility guard (hasSessionApi)', () => {
       await vi.importActual<typeof import('../src/native-engine')>('../src/native-engine');
     class OldSession {
       parse() {}
-      parseMore() {}
       // 0.2.x: shake took (configJson, ownSize) — the two-arg form.
       shake(_config: string, _ownSize: unknown) {}
     }
@@ -36,7 +35,6 @@ describe('native addon compatibility guard (hasSessionApi)', () => {
       await vi.importActual<typeof import('../src/native-engine')>('../src/native-engine');
     class Session {
       parse() {}
-      parseMore() {}
       shake(_config: string) {}
     }
     expect(hasSessionApi({ ShakeSession: Session as never, engineApiVersion: () => 99 })).toBe(

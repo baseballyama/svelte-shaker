@@ -1,4 +1,4 @@
-// Loader for the native prop-scanner addon.
+// Loader for the native engine addon.
 //
 // Resolves the N-API binary across three layouts, in order:
 //   1. A prebuilt, platform-named `.node` next to this file (the PUBLISHED
@@ -7,8 +7,6 @@
 //   3. The in-repo `cargo build` output under `target/{release,debug}` — copied
 //      to a `.node` alongside this loader on demand — so tests and local dev work
 //      straight off a `cargo build` with no `napi build` / publish step.
-//
-// The single export is `{ scan }`, matching the `#[napi] fn scan` in `src/lib.rs`.
 
 const fs = require('node:fs');
 const path = require('node:path');
