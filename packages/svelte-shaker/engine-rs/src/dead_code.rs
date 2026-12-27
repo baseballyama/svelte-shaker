@@ -12,44 +12,27 @@ use crate::eval::{evaluate, evaluate_with_sets, Env, SetEnv};
 /// dead.ts `MAX_EXHAUSTIVE_SET` (same intent as css.rs `MAX_CLASS_COMBOS`).
 const MAX_EXHAUSTIVE_SET: usize = 64;
 
-pub(crate) struct ChainArm {
-    pub(crate) block: Value,
-    pub(crate) test: Value,
-    pub(crate) consequent: Value,
+pub(crate) struct ChainArm<'a> {
+    pub(crate) block: &'a Value,
+    pub(crate) test: &'a Value,
+    pub(crate) consequent: &'a Value,
 }
 
-pub(crate) fn collect_chain(top: &Value) -> (Vec<ChainArm>, Option<Value>) {
+pub(crate) fn collect_chain(top: &Value) -> (Vec<ChainArm<'_>>, Option<&Value>) {
     let mut arms = Vec::new();
-    let mut cur = Some(top.clone());
-    let mut else_frag = None;
-    while let Some(c) = cur {
-        arms.push(ChainArm {
-            block: c.clone(),
-            test: get(&c, "test").clone(),
-            consequent: get(&c, "consequent").clone(),
-        });
-        let alt = get(&c, "alternate").clone();
+    let mut block = top;
+    loop {
+        arms.push(ChainArm { block, test: get(block, "test"), consequent: get(block, "consequent") });
+        let alt = get(block, "alternate");
+        if !str_eq(alt, "type", "Fragment") {
+            return (arms, None);
+        }
         // `{:else if}` = an alternate Fragment whose only node is an elseif IfBlock.
-        let elseif = if str_eq(&alt, "type", "Fragment") {
-            let nodes = arr(&alt, "nodes");
-            if nodes.len() == 1 && str_eq(&nodes[0], "type", "IfBlock") && nodes[0].get("elseif") == Some(&Value::Bool(true)) {
-                Some(nodes[0].clone())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(e) = elseif {
-            cur = Some(e);
-        } else {
-            if str_eq(&alt, "type", "Fragment") {
-                else_frag = Some(alt);
-            }
-            cur = None;
+        match arr(alt, "nodes") {
+            [next] if str_eq(next, "type", "IfBlock") && bool_field(next, "elseif") => block = next,
+            _ => return (arms, Some(alt)),
         }
     }
-    (arms, else_frag)
 }
 
 pub(crate) fn fragment_span(fragment: &Value) -> Option<Span> {
@@ -91,11 +74,11 @@ pub(crate) fn dead_tail(arms: &[ChainArm], truth: &[Option<bool>], from: usize) 
         }
         let arm = &arms[i];
         let end = if i + 1 < arms.len() {
-            off(&arms[i + 1].block, "start")
+            off(arms[i + 1].block, "start")
         } else {
-            consequent_end(&arm.consequent, off(&arm.block, "end"))
+            consequent_end(arm.consequent, off(arm.block, "end"))
         };
-        removed.push((off(&arm.block, "start"), end));
+        removed.push((off(arm.block, "start"), end));
     }
     removed
 }
@@ -103,22 +86,22 @@ pub(crate) fn dead_tail(arms: &[ChainArm], truth: &[Option<bool>], from: usize) 
 /// The full fold decision for one if/else-if chain — the single source of truth
 /// shared by the analysis (dead spans) and the transform (edits), so they can
 /// never disagree on what folds (the §2.1 soundness invariant).
-pub(crate) struct ChainDecision {
+pub(crate) struct ChainDecision<'a> {
     pub(crate) span: Span,
     pub(crate) removed: Vec<Span>,
     /// Consequent/else fragment to re-emit verbatim when the chain collapses.
-    pub(crate) kept: Option<Value>,
+    pub(crate) kept: Option<&'a Value>,
     pub(crate) recurse: bool,
     /// Promote a surviving `{:else if}` to `{#if}`: replace `[from,to)` with `text`.
     pub(crate) header_rewrite: Option<(i64, i64, String)>,
 }
 
-pub(crate) fn decide_chain(top: &Value, env: &Env, set_env: &SetEnv) -> ChainDecision {
+pub(crate) fn decide_chain<'a>(top: &'a Value, env: &Env, set_env: &SetEnv) -> ChainDecision<'a> {
     let (arms, else_frag) = collect_chain(top);
     let span: Span = (off(top, "start"), off(top, "end"));
     let truth: Vec<Option<bool>> = arms
         .iter()
-        .map(|a| evaluate_with_sets(&a.test, env, set_env).map(|lit| lit.is_truthy()))
+        .map(|a| evaluate_with_sets(a.test, env, set_env).map(|lit| lit.is_truthy()))
         .collect();
     let is_true = |t: Option<bool>| t == Some(true);
     let is_false = |t: Option<bool>| t == Some(false);
@@ -129,8 +112,8 @@ pub(crate) fn decide_chain(top: &Value, env: &Env, set_env: &SetEnv) -> ChainDec
         if is_true(truth[i]) && all_earlier_false {
             return ChainDecision {
                 span,
-                removed: around_kept(span, fragment_span(&arms[i].consequent)),
-                kept: Some(arms[i].consequent.clone()),
+                removed: around_kept(span, fragment_span(arms[i].consequent)),
+                kept: Some(arms[i].consequent),
                 recurse: false,
                 header_rewrite: None,
             };
@@ -147,7 +130,7 @@ pub(crate) fn decide_chain(top: &Value, env: &Env, set_env: &SetEnv) -> ChainDec
             if let Some(ef) = else_frag {
                 ChainDecision {
                     span,
-                    removed: around_kept(span, fragment_span(&ef)),
+                    removed: around_kept(span, fragment_span(ef)),
                     kept: Some(ef),
                     recurse: false,
                     header_rewrite: None,
@@ -158,17 +141,17 @@ pub(crate) fn decide_chain(top: &Value, env: &Env, set_env: &SetEnv) -> ChainDec
         }
         Some(0) => {
             let mut removed = dead_tail(&arms, &truth, 0);
-            if let Some(else_span) = exhaustive_else_span(&arms, &else_frag, env, set_env) {
+            if let Some(else_span) = exhaustive_else_span(&arms, else_frag, env, set_env) {
                 removed.push(else_span);
             }
             ChainDecision { span, removed, kept: None, recurse: true, header_rewrite: None }
         }
         Some(k) => {
-            let kept_block = &arms[k].block;
+            let kept_block = arms[k].block;
             let kept_start = off(kept_block, "start");
             let mut removed = vec![(span.0, kept_start)];
             removed.extend(dead_tail(&arms, &truth, k));
-            if let Some(else_span) = exhaustive_else_span(&arms, &else_frag, env, set_env) {
+            if let Some(else_span) = exhaustive_else_span(&arms, else_frag, env, set_env) {
                 removed.push(else_span);
             }
             ChainDecision {
@@ -177,7 +160,7 @@ pub(crate) fn decide_chain(top: &Value, env: &Env, set_env: &SetEnv) -> ChainDec
                 kept: None,
                 recurse: false,
                 // `{:else if ` -> `{#if ` (header runs from block start to its test).
-                header_rewrite: Some((kept_start, off(&arms[k].test, "start"), "{#if ".to_string())),
+                header_rewrite: Some((kept_start, off(arms[k].test, "start"), "{#if ".to_string())),
             }
         }
     }
@@ -198,15 +181,15 @@ pub(crate) fn decide_chain(top: &Value, env: &Env, set_env: &SetEnv) -> ChainDec
 /// some test fire the else body is unreachable in every execution.  Fixpoint
 /// monotonicity: the set only ever SHRINKS, and a proof over a set holds for every
 /// subset, so an else proven dead never revives (a monotone dead-span addition).
-fn exhaustive_else_span(arms: &[ChainArm], else_frag: &Option<Value>, env: &Env, set_env: &SetEnv) -> Option<Span> {
-    let ef = else_frag.as_ref()?;
+fn exhaustive_else_span(arms: &[ChainArm], else_frag: Option<&Value>, env: &Env, set_env: &SetEnv) -> Option<Span> {
+    let ef = else_frag?;
     let (_, to) = fragment_span(ef)?; // None when the else renders nothing
 
     // Exactly one narrowed prop may drive the chain (a cartesian product of two or
     // more sets is out of scope).
     let mut vars: HashSet<String> = HashSet::new();
     for arm in arms {
-        collect_set_vars(&arm.test, set_env, &mut vars);
+        collect_set_vars(arm.test, set_env, &mut vars);
     }
     if vars.len() != 1 {
         return None;
@@ -322,7 +305,7 @@ fn collect_dead_ir(
             if b.elseif || span_contained(span, &spans.dead) {
                 continue;
             }
-            let decision = decide_chain(&b.raw, env, set_env);
+            let decision = decide_chain(b.raw, env, set_env);
             spans.dead.extend(decision.removed);
             if decision.kept.is_some() {
                 spans.reemitted.push(decision.span);

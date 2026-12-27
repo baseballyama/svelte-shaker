@@ -1,6 +1,6 @@
 //! The engine's internal template IR (docs/RUST-MIGRATION.md M4; docs/ARCHITECTURE.md §6.4).
 //!
-//! A typed, owned view of the template STRUCTURE, built by [`from_value`] from the
+//! A typed view of the template STRUCTURE, built by [`from_value`] from the
 //! svelte/compiler-shaped JSON `Value` the engine consumes. There is no direct
 //! rsvelte-tree → IR converter: the native path turns rsvelte's tree into that same `Value`
 //! form (`engine-scan-native/src/parse.rs` `parse_to_value`) and then calls `from_value`. It replaces the per-fixpoint-round re-walking of the
@@ -43,6 +43,8 @@
 
 use serde_json::Value;
 
+use crate::ast::{arr, get};
+
 /// A source span in UTF-16 code units — the unit `MagicEdit` indexes by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -52,45 +54,45 @@ pub struct Span {
 
 /// A template fragment: an ordered list of nodes (`fragment.nodes`).
 #[derive(Clone, Debug, Default)]
-pub struct Fragment {
-    pub nodes: Vec<Node>,
+pub struct Fragment<'a> {
+    pub nodes: Vec<Node<'a>>,
 }
 
 /// One template node. Variants mirror svelte/compiler's template node `type`s (and
 /// rsvelte's `TemplateNode`), so both converters map 1:1. Embedded JS expressions
 /// are kept as `Value` (see the module docs).
 #[derive(Clone, Debug)]
-pub enum Node {
+pub enum Node<'a> {
     Text,
     Comment,
 
     /// `<Local …/>` or `<ns.X …/>` — a rendered component. `name` is the tag.
-    Component(Element),
+    Component(Element<'a>),
     /// A plain HTML element (`<div …>`).
-    RegularElement(Element),
+    RegularElement(Element<'a>),
     /// `<title>`, `<slot>`, and the `<svelte:*>` element-like tags. `name` is the tag
     /// (e.g. `"svelte:head"`); they share the element shape (name + attrs + fragment).
-    SpecialElement(Element),
+    SpecialElement(Element<'a>),
     /// `<svelte:options …>` — carried apart because it drives a whole-component bail
     /// (`accessors` / `customElement`).
-    SvelteOptions(Element),
+    SvelteOptions(Element<'a>),
     /// `<svelte:component this={expr}>` — `expr` is the dynamic component expression.
-    SvelteComponent(DynamicElement),
+    SvelteComponent(DynamicElement<'a>),
     /// `<svelte:element this={expr}>` — `expr` is the dynamic tag expression.
-    SvelteElement(DynamicElement),
+    SvelteElement(DynamicElement<'a>),
 
     /// `{expr}` in the template.
-    ExpressionTag(Expr),
+    ExpressionTag(Expr<'a>),
     /// `{@html expr}`.
-    HtmlTag(Expr),
+    HtmlTag(Expr<'a>),
     /// `{@const …}` — `expr` holds the declaration.
-    ConstTag(Expr),
+    ConstTag(Expr<'a>),
     /// `{@debug a, b}` — the debugged identifier expressions.
-    DebugTag(Vec<Value>),
+    DebugTag(&'a [Value]),
     /// `{@render expr(…)}`.
-    RenderTag(Expr),
+    RenderTag(Expr<'a>),
     /// `{@attach expr}` (as a standalone tag).
-    AttachTag(Expr),
+    AttachTag(Expr<'a>),
     /// Fallback for a KNOWN template tag that the engine does NOT process
     /// type-specifically — it only walks the tag's JS expression (for escape / read
     /// detection). Discipline (see module docs "Fallback discipline"):
@@ -104,54 +106,54 @@ pub enum Node {
     ///  - The converter maps only KNOWN-but-unhandled `type`s here and `debug_assert!`s
     ///    on a truly unknown `type` string, so a new svelte/rsvelte node kind is caught,
     ///    not silently swallowed.
-    OtherTag(OtherTag),
+    OtherTag(OtherTag<'a>),
 
-    IfBlock(Box<IfBlock>),
-    EachBlock(Box<EachBlock>),
-    AwaitBlock(Box<AwaitBlock>),
-    KeyBlock(Box<KeyBlock>),
-    SnippetBlock(Box<SnippetBlock>),
+    IfBlock(Box<IfBlock<'a>>),
+    EachBlock(Box<EachBlock<'a>>),
+    AwaitBlock(Box<AwaitBlock<'a>>),
+    KeyBlock(Box<KeyBlock<'a>>),
+    SnippetBlock(Box<SnippetBlock<'a>>),
 }
 
 /// An element-like node: attributes and child fragment. Covers
 /// `Component` / `RegularElement` / the special elements / `<svelte:options>`.
 #[derive(Clone, Debug)]
-pub struct Element {
-    pub attributes: Vec<Attribute>,
-    pub fragment: Fragment,
+pub struct Element<'a> {
+    pub attributes: Vec<Attribute<'a>>,
+    pub fragment: Fragment<'a>,
 }
 
 /// `<svelte:component>` / `<svelte:element>`: like an element but with a leading
 /// dynamic expression (`this={expr}` / the tag expression).
 #[derive(Clone, Debug)]
-pub struct DynamicElement {
-    pub expr: Value,
-    pub attributes: Vec<Attribute>,
-    pub fragment: Fragment,
+pub struct DynamicElement<'a> {
+    pub expr: &'a Value,
+    pub attributes: Vec<Attribute<'a>>,
+    pub fragment: Fragment<'a>,
 }
 
 /// A tag carrying a single JS expression, kept as Value (`{expr}`, `{@html expr}`, …).
 #[derive(Clone, Debug)]
-pub struct Expr {
-    pub expr: Value,
+pub struct Expr<'a> {
+    pub expr: &'a Value,
 }
 
 /// A JS-carrying tag the engine handles only by generic walk: the raw node Value.
 #[derive(Clone, Debug)]
-pub struct OtherTag {
-    pub node: Value,
+pub struct OtherTag<'a> {
+    pub node: &'a Value,
 }
 
 /// `{#if test}…{:else if}…{:else}…{/if}`. `elseif` marks a node that is itself the
 /// single child of a parent if's `alternate` (an `{:else if}` link), which the
 /// transform treats transparently.
 #[derive(Clone, Debug)]
-pub struct IfBlock {
+pub struct IfBlock<'a> {
     pub span: Span,
     pub elseif: bool,
-    pub test: Value,
-    pub consequent: Fragment,
-    pub alternate: Option<Fragment>,
+    pub test: &'a Value,
+    pub consequent: Fragment<'a>,
+    pub alternate: Option<Fragment<'a>>,
     /// The raw `{#if}` node Value — LOAD-BEARING, not a migration leftover. The typed
     /// walk FINDs if-blocks fast (the per-round hot path), but the dead-branch DECISION
     /// (`decide_chain`) stays on Value: it evaluates the embedded-JS `{#if}` test,
@@ -159,77 +161,77 @@ pub struct IfBlock {
     /// Value that `shake_body`'s `fold_if_blocks` re-emits. That is by design — the
     /// hybrid IR types only the template STRUCTURE and keeps embedded JS as Value — so
     /// `decide_chain` needs the node's Value form here.
-    pub raw: Value,
+    pub raw: &'a Value,
 }
 
 /// `{#each expression as context, index (key)}…{:else}…{/each}`.
 #[derive(Clone, Debug)]
-pub struct EachBlock {
-    pub expression: Value,
-    pub context: Option<Value>,
-    pub index: Option<String>,
-    pub key: Option<Value>,
-    pub body: Fragment,
-    pub fallback: Option<Fragment>,
+pub struct EachBlock<'a> {
+    pub expression: &'a Value,
+    pub context: Option<&'a Value>,
+    pub index: Option<&'a str>,
+    pub key: Option<&'a Value>,
+    pub body: Fragment<'a>,
+    pub fallback: Option<Fragment<'a>>,
 }
 
 /// `{#await expression}…{:then value}…{:catch error}…{/await}`.
 #[derive(Clone, Debug)]
-pub struct AwaitBlock {
-    pub expression: Value,
-    pub value: Option<Value>,
-    pub error: Option<Value>,
-    pub pending: Option<Fragment>,
-    pub then: Option<Fragment>,
-    pub catch: Option<Fragment>,
+pub struct AwaitBlock<'a> {
+    pub expression: &'a Value,
+    pub value: Option<&'a Value>,
+    pub error: Option<&'a Value>,
+    pub pending: Option<Fragment<'a>>,
+    pub then: Option<Fragment<'a>>,
+    pub catch: Option<Fragment<'a>>,
 }
 
 /// `{#key expression}…{/key}`.
 #[derive(Clone, Debug)]
-pub struct KeyBlock {
-    pub expression: Value,
-    pub fragment: Fragment,
+pub struct KeyBlock<'a> {
+    pub expression: &'a Value,
+    pub fragment: Fragment<'a>,
 }
 
 /// `{#snippet name(params)}…{/snippet}`.
 #[derive(Clone, Debug)]
-pub struct SnippetBlock {
+pub struct SnippetBlock<'a> {
     /// The snippet name expression (an Identifier), kept as Value.
-    pub expression: Value,
-    pub parameters: Vec<Value>,
-    pub body: Fragment,
+    pub expression: &'a Value,
+    pub parameters: &'a [Value],
+    pub body: Fragment<'a>,
 }
 
 /// An attribute or directive on an element/component.
 #[derive(Clone, Debug)]
-pub enum Attribute {
+pub enum Attribute<'a> {
     /// `name="…"` / `name={expr}` / `name`. `value` is the raw attribute `value`
     /// (Value: `true`, an ExpressionTag, or a sequence of Text/ExpressionTag), read
     /// by the css / fold analysis unchanged.
-    Attribute(NamedAttr),
+    Attribute(NamedAttr<'a>),
     /// `{...expr}`.
-    Spread(Expr),
+    Spread(Expr<'a>),
     /// `bind:name={expr}`.
-    Bind(NamedAttr),
+    Bind(NamedAttr<'a>),
     /// `class:name={expr}`.
-    Class(NamedAttr),
+    Class(NamedAttr<'a>),
     /// `style:name={value}`.
-    Style(NamedAttr),
+    Style(NamedAttr<'a>),
     /// A KNOWN directive the engine does not process type-specifically — `on:` /
     /// `use:` / `transition:` / `animate:` / `let:` / `{@attach}`. Same discipline as
     /// [`Node::OtherTag`]: the engine only walks its expression for escapes, so this
     /// keeps the raw node Value and that Value MUST be fed to the escape/reads
     /// Value-walk (invariant below). The converter maps only these known directive
     /// `type`s here and `debug_assert!`s on an unknown attribute `type`.
-    Other(OtherTag),
+    Other(OtherTag<'a>),
 }
 
 /// An attribute/directive: its raw `value`/`expression` Value.
 #[derive(Clone, Debug)]
-pub struct NamedAttr {
+pub struct NamedAttr<'a> {
     /// The attribute `value` (for `Attribute`/`Style`) or `expression` (for
     /// `Bind`/`Class`), kept as Value for the css / fold / escape reads.
-    pub value: Value,
+    pub value: &'a Value,
 }
 
 /// The typed template STRUCTURE of a component — just its top-level fragment. The
@@ -239,8 +241,8 @@ pub struct NamedAttr {
 /// fixpoint round) so nothing here duplicates that AST. Passes that also need the
 /// instance / module scripts take the AST `Value` as a separate argument.
 #[derive(Clone, Debug)]
-pub struct Root {
-    pub fragment: Fragment,
+pub struct Root<'a> {
+    pub fragment: Fragment<'a>,
 }
 
 // =============================================================================
@@ -257,14 +259,11 @@ fn u32_at(node: &Value, key: &str) -> u32 {
 fn span_of(node: &Value) -> Span {
     Span { start: u32_at(node, "start"), end: u32_at(node, "end") }
 }
-fn cloned(node: &Value, key: &str) -> Value {
-    node.get(key).cloned().unwrap_or(Value::Null)
-}
-fn opt_val(node: &Value, key: &str) -> Option<Value> {
-    node.get(key).filter(|v| !v.is_null()).cloned()
+fn opt_val<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
+    node.get(key).filter(|v| !v.is_null())
 }
 
-fn fragment_from(frag: Option<&Value>) -> Fragment {
+fn fragment_from(frag: Option<&Value>) -> Fragment<'_> {
     let nodes = frag
         .and_then(|f| f.get("nodes"))
         .and_then(Value::as_array)
@@ -272,30 +271,30 @@ fn fragment_from(frag: Option<&Value>) -> Fragment {
         .unwrap_or_default();
     Fragment { nodes }
 }
-fn frag_field(node: &Value, key: &str) -> Fragment {
+fn frag_field<'a>(node: &'a Value, key: &str) -> Fragment<'a> {
     fragment_from(node.get(key))
 }
-fn opt_frag(node: &Value, key: &str) -> Option<Fragment> {
+fn opt_frag<'a>(node: &'a Value, key: &str) -> Option<Fragment<'a>> {
     node.get(key).filter(|v| !v.is_null()).map(|f| fragment_from(Some(f)))
 }
 
-fn element_from(node: &Value) -> Element {
+fn element_from(node: &Value) -> Element<'_> {
     Element { attributes: attrs_from(node), fragment: frag_field(node, "fragment") }
 }
-fn dynamic_from(node: &Value, expr_key: &str) -> DynamicElement {
-    DynamicElement { expr: cloned(node, expr_key), attributes: attrs_from(node), fragment: frag_field(node, "fragment") }
+fn dynamic_from<'a>(node: &'a Value, expr_key: &str) -> DynamicElement<'a> {
+    DynamicElement { expr: get(node, expr_key), attributes: attrs_from(node), fragment: frag_field(node, "fragment") }
 }
-fn expr_from(node: &Value, key: &str) -> Expr {
-    Expr { expr: cloned(node, key) }
+fn expr_from<'a>(node: &'a Value, key: &str) -> Expr<'a> {
+    Expr { expr: get(node, key) }
 }
 
 /// Convert a whole component AST (svelte/compiler JSON) into the IR. Only the template
 /// fragment is materialized; the scripts / `<style>` stay in the caller's AST `Value`.
-pub fn from_value(ast: &Value) -> Root {
+pub fn from_value(ast: &Value) -> Root<'_> {
     Root { fragment: fragment_from(ast.get("fragment")) }
 }
 
-fn node_from(node: &Value) -> Node {
+fn node_from(node: &Value) -> Node<'_> {
     match ntype(node) {
         "Text" => Node::Text,
         "Comment" => Node::Comment,
@@ -311,25 +310,25 @@ fn node_from(node: &Value) -> Node {
         "ConstTag" => Node::ConstTag(expr_from(node, "declaration")),
         "RenderTag" => Node::RenderTag(expr_from(node, "expression")),
         "AttachTag" => Node::AttachTag(expr_from(node, "expression")),
-        "DebugTag" => Node::DebugTag(node.get("identifiers").and_then(Value::as_array).cloned().unwrap_or_default()),
+        "DebugTag" => Node::DebugTag(arr(node, "identifiers")),
         "IfBlock" => Node::IfBlock(Box::new(IfBlock {
             span: span_of(node),
             elseif: node.get("elseif") == Some(&Value::Bool(true)),
-            test: cloned(node, "test"),
+            test: get(node, "test"),
             consequent: frag_field(node, "consequent"),
             alternate: opt_frag(node, "alternate"),
-            raw: node.clone(),
+            raw: node,
         })),
         "EachBlock" => Node::EachBlock(Box::new(EachBlock {
-            expression: cloned(node, "expression"),
+            expression: get(node, "expression"),
             context: opt_val(node, "context"),
-            index: node.get("index").and_then(Value::as_str).map(str::to_string),
+            index: node.get("index").and_then(Value::as_str),
             key: opt_val(node, "key"),
             body: frag_field(node, "body"),
             fallback: opt_frag(node, "fallback"),
         })),
         "AwaitBlock" => Node::AwaitBlock(Box::new(AwaitBlock {
-            expression: cloned(node, "expression"),
+            expression: get(node, "expression"),
             value: opt_val(node, "value"),
             error: opt_val(node, "error"),
             pending: opt_frag(node, "pending"),
@@ -337,34 +336,34 @@ fn node_from(node: &Value) -> Node {
             catch: opt_frag(node, "catch"),
         })),
         "KeyBlock" => Node::KeyBlock(Box::new(KeyBlock {
-            expression: cloned(node, "expression"),
+            expression: get(node, "expression"),
             fragment: frag_field(node, "fragment"),
         })),
         "SnippetBlock" => Node::SnippetBlock(Box::new(SnippetBlock {
-            expression: cloned(node, "expression"),
-            parameters: node.get("parameters").and_then(Value::as_array).cloned().unwrap_or_default(),
+            expression: get(node, "expression"),
+            parameters: arr(node, "parameters"),
             body: frag_field(node, "body"),
         })),
         // Known JS-carrying tag the engine only generic-walks; its expression is
         // reached through the Value-walk delegation (see the fallback invariant).
-        "DeclarationTag" => Node::OtherTag(OtherTag { node: node.clone() }),
+        "DeclarationTag" => Node::OtherTag(OtherTag { node }),
         other => {
             debug_assert!(false, "ir: unknown template node type {other:?}");
-            Node::OtherTag(OtherTag { node: node.clone() })
+            Node::OtherTag(OtherTag { node })
         }
     }
 }
 
-fn attrs_from(node: &Value) -> Vec<Attribute> {
+fn attrs_from(node: &Value) -> Vec<Attribute<'_>> {
     node.get("attributes")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().map(attr_from).collect())
         .unwrap_or_default()
 }
-fn named_attr(node: &Value, value_key: &str) -> NamedAttr {
-    NamedAttr { value: cloned(node, value_key) }
+fn named_attr<'a>(node: &'a Value, value_key: &str) -> NamedAttr<'a> {
+    NamedAttr { value: get(node, value_key) }
 }
-fn attr_from(attr: &Value) -> Attribute {
+fn attr_from(attr: &Value) -> Attribute<'_> {
     match ntype(attr) {
         "Attribute" => Attribute::Attribute(named_attr(attr, "value")),
         "SpreadAttribute" => Attribute::Spread(expr_from(attr, "expression")),
@@ -372,10 +371,10 @@ fn attr_from(attr: &Value) -> Attribute {
         "ClassDirective" => Attribute::Class(named_attr(attr, "expression")),
         "StyleDirective" => Attribute::Style(named_attr(attr, "value")),
         "OnDirective" | "UseDirective" | "TransitionDirective" | "AnimateDirective" | "LetDirective"
-        | "AttachTag" => Attribute::Other(OtherTag { node: attr.clone() }),
+        | "AttachTag" => Attribute::Other(OtherTag { node: attr }),
         other => {
             debug_assert!(false, "ir: unknown attribute type {other:?}");
-            Attribute::Other(OtherTag { node: attr.clone() })
+            Attribute::Other(OtherTag { node: attr })
         }
     }
 }
@@ -388,7 +387,7 @@ fn attr_from(attr: &Value) -> Attribute {
 // =============================================================================
 
 /// Visit every node in `fragment` and its descendants.
-pub fn walk<F: FnMut(&Node)>(fragment: &Fragment, f: &mut F) {
+pub fn walk<'a, F: FnMut(&Node<'a>)>(fragment: &Fragment<'a>, f: &mut F) {
     for node in &fragment.nodes {
         visit(node, f);
     }
@@ -396,7 +395,7 @@ pub fn walk<F: FnMut(&Node)>(fragment: &Fragment, f: &mut F) {
 
 /// Exhaustive over `Node` so a new fragment-bearing variant is a compile error here,
 /// never a silently-unvisited subtree (which could drop a `<Component>` call site).
-fn visit<F: FnMut(&Node)>(node: &Node, f: &mut F) {
+fn visit<'a, F: FnMut(&Node<'a>)>(node: &Node<'a>, f: &mut F) {
     f(node);
     match node {
         Node::Component(e)
@@ -436,9 +435,9 @@ fn visit<F: FnMut(&Node)>(node: &Node, f: &mut F) {
     }
 }
 
-impl Node {
+impl<'a> Node<'a> {
     /// The node's attributes (element-like nodes carry them; others have none).
-    pub fn attributes(&self) -> &[Attribute] {
+    pub fn attributes(&self) -> &[Attribute<'a>] {
         match self {
             Node::Component(e) | Node::RegularElement(e) | Node::SpecialElement(e) | Node::SvelteOptions(e) => &e.attributes,
             Node::SvelteComponent(d) | Node::SvelteElement(d) => &d.attributes,
@@ -449,32 +448,32 @@ impl Node {
     /// Every JS expression Value this node embeds DIRECTLY (not its attributes'
     /// expressions — [`Attribute::value`] — and not its child fragments). The
     /// reads/escape passes delegate these to the Value walk (the fallback invariant).
-    pub fn embedded_exprs(&self) -> Vec<&Value> {
+    pub fn embedded_exprs(&self) -> Vec<&'a Value> {
         match self {
             Node::ExpressionTag(e) | Node::HtmlTag(e) | Node::ConstTag(e) | Node::RenderTag(e)
-            | Node::AttachTag(e) => vec![&e.expr],
+            | Node::AttachTag(e) => vec![e.expr],
             Node::DebugTag(ids) => ids.iter().collect(),
-            Node::SvelteComponent(d) | Node::SvelteElement(d) => vec![&d.expr],
-            Node::IfBlock(b) => vec![&b.test],
+            Node::SvelteComponent(d) | Node::SvelteElement(d) => vec![d.expr],
+            Node::IfBlock(b) => vec![b.test],
             Node::EachBlock(b) => {
-                let mut v = vec![&b.expression];
+                let mut v = vec![b.expression];
                 v.extend(b.context.iter());
                 v.extend(b.key.iter());
                 v
             }
             Node::AwaitBlock(b) => {
-                let mut v = vec![&b.expression];
+                let mut v = vec![b.expression];
                 v.extend(b.value.iter());
                 v.extend(b.error.iter());
                 v
             }
-            Node::KeyBlock(b) => vec![&b.expression],
+            Node::KeyBlock(b) => vec![b.expression],
             Node::SnippetBlock(b) => {
-                let mut v = vec![&b.expression];
+                let mut v = vec![b.expression];
                 v.extend(b.parameters.iter());
                 v
             }
-            Node::OtherTag(o) => vec![&o.node],
+            Node::OtherTag(o) => vec![o.node],
             Node::Text | Node::Comment | Node::Component(_) | Node::RegularElement(_)
             | Node::SpecialElement(_) | Node::SvelteOptions(_) => vec![],
         }
@@ -483,7 +482,7 @@ impl Node {
     /// The node's child fragments (element bodies, block arms). Used to descend the
     /// template without the generic `walk` (e.g. the dead-branch scan, which needs
     /// custom recursion control at `{#if}` nodes).
-    pub fn child_fragments(&self) -> Vec<&Fragment> {
+    pub fn child_fragments(&self) -> Vec<&Fragment<'a>> {
         match self {
             Node::Component(e) | Node::RegularElement(e) | Node::SpecialElement(e) | Node::SvelteOptions(e) => vec![&e.fragment],
             Node::SvelteComponent(d) | Node::SvelteElement(d) => vec![&d.fragment],
@@ -507,14 +506,14 @@ impl Node {
     }
 }
 
-impl Attribute {
+impl<'a> Attribute<'a> {
     /// The attribute's JS Value — its `value` (Attribute/Bind/Class/Style) or
     /// `expression` (Spread), or the raw directive node (Other). `None` for none.
-    pub fn value(&self) -> Option<&Value> {
+    pub fn value(&self) -> Option<&'a Value> {
         match self {
-            Attribute::Attribute(a) | Attribute::Bind(a) | Attribute::Class(a) | Attribute::Style(a) => Some(&a.value),
-            Attribute::Spread(e) => Some(&e.expr),
-            Attribute::Other(o) => Some(&o.node),
+            Attribute::Attribute(a) | Attribute::Bind(a) | Attribute::Class(a) | Attribute::Style(a) => Some(a.value),
+            Attribute::Spread(e) => Some(e.expr),
+            Attribute::Other(o) => Some(o.node),
         }
     }
 }

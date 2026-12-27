@@ -154,7 +154,7 @@ fn classify_site(
     drop_eligible: &mut HashMap<String, HashMap<String, bool>>,
     removals: &mut HashMap<String, Vec<ReverseOp>>,
 ) {
-    let attrs = &node.attributes;
+    let attrs = node.attributes;
     let has_spread = attrs.iter().any(|a| type_of(a) == Some("SpreadAttribute"));
     for attr in attrs {
         let name = match attr.get("name").and_then(Value::as_str) {

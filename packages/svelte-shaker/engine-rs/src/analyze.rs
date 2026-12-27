@@ -90,7 +90,7 @@ pub(crate) fn template_bindings_ir(ast: &Value, root: &crate::ir::Root) -> (Vec<
             }
             ir::Node::SnippetBlock(b) => {
                 add_pattern_names(&b.expression, &mut names.shadowed);
-                for p in &b.parameters {
+                for p in b.parameters {
                     add_pattern_names(p, &mut names.shadowed);
                 }
             }
@@ -100,7 +100,7 @@ pub(crate) fn template_bindings_ir(ast: &Value, root: &crate::ir::Root) -> (Vec<
                 }
             }
             ir::Node::DebugTag(idents) => {
-                for ident in idents {
+                for ident in *idents {
                     add_pattern_names(ident, &mut names.pinned);
                 }
             }

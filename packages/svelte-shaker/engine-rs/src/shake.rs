@@ -744,7 +744,7 @@ pub(crate) fn remove_call_site_attributes(
             if drop.is_empty() {
                 continue;
             }
-            for attr in &call.node.attributes {
+            for attr in call.node.attributes {
                 if type_of(attr) == Some("Attribute") {
                     if let Some(name) = attr.get("name").and_then(Value::as_str) {
                         if drop.contains(name) && is_side_effect_free(get(attr, "value"), owner_env) {

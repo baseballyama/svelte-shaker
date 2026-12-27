@@ -2,20 +2,18 @@
 //! value-use / non-reference predicates shared across the analysis and transform.
 
 use serde_json::Value;
-use std::borrow::Cow;
 
-const NULL: Value = Value::Null;
+pub(crate) const NULL: Value = Value::Null;
 
 /// The parts of an attribute `value` as a uniform slice. svelte stores it either as
 /// an ARRAY of `Text`/`ExpressionTag` nodes (`name="a{b}c"`) or — for a single
 /// interpolation, literal, or the boolean shorthand — as the bare node itself; this
-/// borrows the array in place and wraps a bare value in a one-element slice so callers
-/// iterate one way. Callers still handle the `true` (boolean shorthand) / `Null`
+/// views a bare node as a one-element slice so callers iterate one way. Callers still handle the `true` (boolean shorthand) / `Null`
 /// cases first, since those carry call-site-specific meaning.
-pub(crate) fn attr_value_parts(value: &Value) -> Cow<'_, [Value]> {
+pub(crate) fn attr_value_parts(value: &Value) -> &[Value] {
     match value {
-        Value::Array(a) => Cow::Borrowed(a.as_slice()),
-        _ => Cow::Owned(vec![value.clone()]),
+        Value::Array(a) => a,
+        _ => std::slice::from_ref(value),
     }
 }
 
@@ -88,7 +86,7 @@ pub(crate) fn push_unique(out: &mut Vec<String>, name: &str) {
 /// `fragment.nodes` ARRAY (arrays ARE walked in order); a future pass that needs the
 /// source order of nodes reached THROUGH object fields must walk [`crate::ir::walk`]
 /// instead, whose typed template IR preserves source order by construction.
-pub(crate) fn walk(root: &Value, f: &mut impl FnMut(&Value)) {
+pub(crate) fn walk<'a>(root: &'a Value, f: &mut impl FnMut(&'a Value)) {
     match root {
         Value::Object(map) => {
             f(root);

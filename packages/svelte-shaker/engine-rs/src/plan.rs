@@ -221,14 +221,13 @@ pub(crate) fn build_plan(
 }
 
 /// The source-level fields later phases need from one rendered component. Keeping
-/// this flat avoids cloning the component's entire descendant fragment into every
-/// analysis/mono record: later phases need only attributes plus a compact summary
-/// of each direct body node.
+/// this flat gives every analysis/mono record only what it needs: attributes plus a
+/// compact summary of each direct body node.
 #[derive(Clone)]
-pub(crate) struct CallSiteNode {
+pub(crate) struct CallSiteNode<'a> {
     pub(crate) name: String,
     pub(crate) span: Span,
-    pub(crate) attributes: Box<[Value]>,
+    pub(crate) attributes: &'a [Value],
     pub(crate) body: Box<[CallBodyNode]>,
 }
 
@@ -245,23 +244,23 @@ pub(crate) enum CallBodyKind {
     Children,
 }
 
-pub(crate) struct ChildCall {
+pub(crate) struct ChildCall<'a> {
     pub(crate) child_id: String,
-    pub(crate) node: CallSiteNode,
+    pub(crate) node: CallSiteNode<'a>,
     /// Parsed once during model construction and borrowed by every fixpoint round.
     /// This replaces rebuilding the same explicit-prop map on each round.
-    pub(crate) site: CallSite,
+    pub(crate) site: CallSite<'a>,
 }
 
-pub(crate) struct Model {
+pub(crate) struct Model<'a> {
     pub(crate) id: String,
-    pub(crate) ast: Value,
+    pub(crate) ast: &'a Value,
     /// The typed template IR (M4), built once from `ast`. The fixpoint's dead-branch
     /// scan reads it instead of re-walking `ast` each round. It coexists with `ast` by
     /// design: the IR types only the template STRUCTURE, while the engine's other phases
     /// (shake_body, css, fold) read `ast` as `Value` (see `ir.rs` module docs).
-    pub(crate) ir: crate::ir::Root,
-    pub(crate) props_info: Option<PropsInfo>,
+    pub(crate) ir: crate::ir::Root<'a>,
+    pub(crate) props_info: Option<PropsInfo<'a>>,
     /// The inputs this component can observe (docs §PR4) — drives the reverse pass.
     pub(crate) reachable_inputs: ReachableInputs,
     /// EXTERNAL names of props this component DECLARES but never READS (docs §PR7).
@@ -282,7 +281,7 @@ pub(crate) struct Model {
     /// / `const count = 0`) folds in the child. Static per file (`compute_script_const_env`).
     pub(crate) script_const_env: HashMap<String, Literal>,
     /// Flat call-site records for every rendered child, in source order.
-    pub(crate) child_calls: Vec<ChildCall>,
+    pub(crate) child_calls: Vec<ChildCall<'a>>,
     pub(crate) escaped: Vec<String>,
     /// The component has a `<style>` and code that edits classes or attributes of a DOM
     /// node, so its markup does not say which selectors match (see `edits_dom`).
@@ -295,29 +294,29 @@ pub(crate) struct Model {
     pub(crate) bail_reasons: Vec<String>,
 }
 
-pub(crate) fn build_model_full(id: &str, ast: Value, edges: &[&Value]) -> Model {
+pub(crate) fn build_model_full<'a>(id: &str, ast: &'a Value, edges: &[&Value]) -> Model<'a> {
     let imports = edge_imports(edges);
-    let props_info = declared_props_full(&ast);
-    let reachable_inputs = compute_reachable_inputs(&ast, &props_info);
+    let props_info = declared_props_full(ast);
+    let reachable_inputs = compute_reachable_inputs(ast, &props_info);
     // The template binder scan runs over the typed IR (built via Value→IR — only the
     // template-structure walks use it, see ir.rs). The instance-script half of
     // `template_bindings_ir` stays a Value walk; embedded template JS is delegated to
     // the same Value `collect_written`.
-    let ir_root = crate::ir::from_value(&ast);
-    let (shadowed_vec, pinned_vec, written_vec) = template_bindings_ir(&ast, &ir_root);
+    let ir_root = crate::ir::from_value(ast);
+    let (shadowed_vec, pinned_vec, written_vec) = template_bindings_ir(ast, &ir_root);
     let shadowed: HashSet<String> = shadowed_vec.into_iter().collect();
     let pinned: HashSet<String> = pinned_vec.into_iter().collect();
     let written: HashSet<String> = written_vec.into_iter().collect();
-    let implicit_reads = collect_implicit_reads(&ast);
-    let unread_declared = compute_unread_declared(&ast, &props_info, &shadowed, &pinned, &written, &implicit_reads);
-    let props_declaration = props_info.as_ref().map(|p| p.declaration.clone()).unwrap_or(Value::Null);
-    let script_const_env = compute_script_const_env(&ast, &props_declaration, &written);
-    let mut bail_reasons = component_bail(&ast);
+    let implicit_reads = collect_implicit_reads(ast);
+    let unread_declared = compute_unread_declared(ast, &props_info, &shadowed, &pinned, &written, &implicit_reads);
+    let props_declaration = props_info.as_ref().map_or(&NULL, |p| p.declaration);
+    let script_const_env = compute_script_const_env(ast, props_declaration, &written);
+    let mut bail_reasons = component_bail(ast);
     if props_info.as_ref().map(|p| p.shares_statement).unwrap_or(false) {
         bail_reasons.push("$props() shares a multi-declarator statement".to_string());
     }
     let mut child_calls = Vec::new();
-    walk(get(&ast, "fragment"), &mut |n| {
+    walk(get(ast, "fragment"), &mut |n| {
         if str_eq(n, "type", "Component") {
             if let Some(name) = n.get("name").and_then(Value::as_str) {
                 if let Some(cid) = imports.get(name) {
@@ -352,7 +351,7 @@ pub(crate) fn build_model_full(id: &str, ast: Value, edges: &[&Value]) -> Model 
                         node: CallSiteNode {
                             name: name.to_string(),
                             span: (off(n, "start"), off(n, "end")),
-                            attributes: arr(n, "attributes").to_vec().into_boxed_slice(),
+                            attributes: arr(n, "attributes"),
                             body,
                         },
                         site: read_call_site(n),
@@ -361,11 +360,11 @@ pub(crate) fn build_model_full(id: &str, ast: Value, edges: &[&Value]) -> Model 
             }
         }
     });
-    let props_pattern = props_info.as_ref().map(|p| &p.pattern);
-    let styles_from_script = !get(&ast, "css").is_null() && edits_dom(&ast, props_pattern);
-    let hidden_transitions = may_render_transition(&ast, &imports, &shadowed);
-    let imported = imported_locals(&ast);
-    let escaped = escaped_components_ir(&ast, &ir_root, &imports, &imported, &namespace_locals(&ast));
+    let props_pattern = props_info.as_ref().map(|p| p.pattern);
+    let styles_from_script = !get(ast, "css").is_null() && edits_dom(ast, props_pattern);
+    let hidden_transitions = may_render_transition(ast, &imports, &shadowed);
+    let imported = imported_locals(ast);
+    let escaped = escaped_components_ir(ast, &ir_root, &imports, &imported, &namespace_locals(ast));
     Model {
         id: id.to_string(),
         ast,
