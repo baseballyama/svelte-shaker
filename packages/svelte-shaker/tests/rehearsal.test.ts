@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { build, createBuilder, createLogger, type Plugin } from 'vite';
@@ -225,7 +225,6 @@ describe.concurrent('building one side alone', () => {
   it('decides anew when the same app is built again in one process', async ({ expect }) => {
     await withApp(MOUNT, async (root) => {
       const first = await buildOne(root, 'client.ts');
-      const { writeFileSync } = await import('node:fs');
       writeFileSync(
         join(root, 'App.svelte'),
         APP['App.svelte']!.replace('<Widget/>', '<Widget mode="on"/>'),
@@ -234,6 +233,46 @@ describe.concurrent('building one side alone', () => {
       expect(first.code).not.toContain('WIDGET-ON');
       expect(second.code).toContain('WIDGET-ON');
       expect(second.warnings).toEqual([]);
+    });
+  });
+
+  it('keeps concurrent builds of one root apart', async ({ expect }) => {
+    const files = {
+      ...MOUNT,
+      'Other.svelte': `<script>\n  import Widget from './Widget.svelte';\n</script>\n<Widget mode="on"/>`,
+      'other.ts': MOUNT['client.ts']!.replace('App.svelte', 'Other.svelte'),
+    };
+    await withApp(files, async (root) => {
+      const [app, other] = await Promise.all([
+        buildOne(root, 'client.ts'),
+        buildOne(root, 'other.ts'),
+      ]);
+      expect([...app.warnings, ...other.warnings]).toEqual([]);
+      expect(app.code).not.toContain('WIDGET-ON');
+      expect(other.code).toContain('WIDGET-ON');
+    });
+  });
+
+  it('decides anew after a build that failed at its very end', async ({ expect }) => {
+    await withApp(MOUNT, async (root) => {
+      let fail = true;
+      const flaky: Plugin = {
+        name: 'test:close',
+        closeBundle() {
+          if (fail) throw new Error('at the end');
+        },
+      };
+      const config = {
+        root,
+        configFile: false as const,
+        logLevel: 'silent' as const,
+        build: { write: false, minify: false, rollupOptions: { input: join(root, 'client.ts') } },
+        plugins: [shaker(), svelte({ configFile: false }), flaky],
+      };
+      await expect(build(config)).rejects.toThrow('at the end');
+      fail = false;
+      writeFileSync(join(root, 'Widget.svelte'), WIDGET.replace('WIDGET-OFF', 'EDITED'));
+      await expect(build(config)).resolves.toBeDefined();
     });
   });
 
@@ -322,6 +361,19 @@ export default {
     });
   });
 
+  it('sees the command line of the real build', async ({ expect }) => {
+    const files = {
+      ...MOUNT,
+      'vite.config.ts': `import * as fs from 'node:fs';\nfs.appendFileSync(new URL('./argv.txt', import.meta.url), JSON.stringify(process.argv.slice(1)) + '\\n');\n${config()}`,
+    };
+    await withApp(files, async (root) => {
+      await (await createBuilder({ root }, null)).buildApp();
+      const seen = readFileSync(join(root, 'argv.txt'), 'utf-8').trim().split('\n');
+      expect(seen).toHaveLength(2);
+      expect(seen[1]).toBe(seen[0]);
+    });
+  });
+
   it('reports why it failed', async ({ expect }) => {
     const failing = `{ name: 'test:child-only', buildStart() { if (process.env.SVELTE_SHAKER_CAPTURE_FILE) throw new Error('child only'); } },`;
     await withApp({ ...MOUNT, 'vite.config.ts': config(failing) }, async (root) => {
@@ -365,7 +417,9 @@ describe.concurrent('monomorphized variants', () => {
         await withApp(CORRELATED, async (root) => {
           const control = await buildApp(root, { plugins, shake: false });
           const shaken = await buildApp(root, { plugins, shake: { engine } });
-          expect(shaken.html).toBe(control.html);
+          // A variant has a scoping class of its own; only the generated name differs.
+          const unscoped = (html: string): string => html.replace(/svelte-\w+/g, 'svelte-x');
+          expect(unscoped(shaken.html)).toBe(unscoped(control.html));
           expect(control.client).toContain('HEAVY');
           expect(shaken.client).not.toContain('HEAVY');
           expect(shaken.client).toContain('LEAF');
@@ -374,4 +428,38 @@ describe.concurrent('monomorphized variants', () => {
       });
     }
   }
+
+  it('do not override one another, and pass for components with other plugins', async ({
+    expect,
+  }) => {
+    const files = {
+      ...CORRELATED,
+      'App.svelte': `<script>\n  import Child from './ui/Child.svelte';\n</script>\n<Child a={0} b={1} kind="danger"/><Child a={1} b={0} kind="primary"/>`,
+      'ui/Child.svelte': `<script>\n  import Heavy from './Heavy.svelte';\n  let { a, b, kind } = $props();\n</script>\n{#if a === 1 && b === 1}<Heavy/>{/if}<p class="btn {kind}">__VERSION__</p>\n<style>.btn { color: black } .danger { color: red } .primary { color: blue }</style>`,
+    };
+    const version = (): Plugin => ({
+      name: 'test:version',
+      enforce: 'post',
+      transform: (code, id) =>
+        id.endsWith('.svelte') ? code.replaceAll('__VERSION__', '1.2.3') : null,
+    });
+    const rejectsEmpty = (): Plugin => ({
+      name: 'test:rejects-empty',
+      enforce: 'pre',
+      transform(code, id) {
+        if (id.endsWith('.svelte') && !code.includes('<')) throw new Error('empty component');
+      },
+    });
+    await withApp(files, async (root) => {
+      const plugins = () => [version(), rejectsEmpty()];
+      const { client, css, html } = await buildApp(root, { plugins });
+      expect(client).not.toContain('HEAVY');
+      expect(client).not.toContain('__VERSION__');
+      expect(html).toContain('1.2.3');
+      // Rules of equal specificity: each `.btn` may only reach its own variant.
+      const scopes = [...css.matchAll(/\.btn\.(svelte-\w+)/g)].map((m) => m[1]);
+      expect(scopes).toHaveLength(2);
+      expect(new Set(scopes).size).toBe(2);
+    });
+  });
 });

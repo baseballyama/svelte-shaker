@@ -161,6 +161,13 @@ describe('uses that escape a component', () => {
     'a re-export from <script module>': {
       '/A.svelte': `<script module>export { default as X } from './C.svelte'</script>`,
     },
+    'an import the instance script exports': {
+      '/A.svelte': script(`import C from './C.svelte'; export { C as Inner }`),
+    },
+    'a namespace the instance script exports': {
+      '/A.svelte': script(`import * as p from './p'; export { p }`),
+      '/p': PARTS,
+    },
     'a namespace used as a value': {
       '/A.svelte': script(`import * as p from './p'; const all = Object.values(p)`),
       '/p': PARTS,

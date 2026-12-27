@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import { compile } from 'svelte/compiler';
-import type { Environment, Plugin, ResolvedConfig, Rollup, ViteBuilder } from 'vite';
+import type { Environment, InlineConfig, Plugin, ResolvedConfig, ViteBuilder } from 'vite';
 import { analyzeInput } from './analyze.js';
 import {
   captureModules,
@@ -344,22 +344,6 @@ function replaceSource(code: string): { code: string; map: { mappings: '' } } {
   return { code, map: { mappings: '' } };
 }
 
-/** What vite-plugin-svelte records about a component it compiled with a `<style>`. */
-interface SvelteMeta {
-  css: { code: string; map?: Rollup.ExistingRawSourceMap; hasGlobal?: boolean };
-}
-
-/** A variant's stylesheet, loaded the way vite-plugin-svelte loads a component's. */
-function loadStyle(owner: ModuleId, { css }: SvelteMeta): Rollup.LoadResult {
-  return {
-    code: css.code,
-    map: css.map ?? null,
-    moduleType: 'css',
-    // Lets Vite drop scoped styles together with a component that is tree-shaken.
-    ...(css.hasGlobal === false && { meta: { vite: { cssScopeTo: [owner, 'default'] } } }),
-  };
-}
-
 /** The shake decision for a whole app, shared by the builds of all its environments. */
 interface ShakePlan {
   /** Shaken source per component the shake changed. */
@@ -382,22 +366,31 @@ interface Session {
   environments: CapturedEnvironment[];
   /** `null`: this build is not shaken. */
   plan: ShakePlan | null;
-  /** Environments whose real build is over; building one again is a new app build. */
-  closed: Set<string>;
+  /** Environments whose real build has begun; building one again is a new app build. */
+  started: Set<string>;
 }
 
-/** Kept on `globalThis`: a nested build loads the config, and this module, anew. */
-const sessions: Map<string, Session> = ((
-  globalThis as { [key: symbol]: Map<string, Session> | undefined }
-)[Symbol.for('svelte-shaker.sessions')] ??= new Map());
+/**
+ * Open sessions, by the inline config every environment of one build shares, so that
+ * concurrent builds of one root stay apart.  SvelteKit 2 starts its client build with a
+ * config of its own; those builds are found by project instead.  Kept on `globalThis`,
+ * because a nested build loads the config, and this module, anew.
+ */
+interface Sessions {
+  byConfig: WeakMap<InlineConfig, Session>;
+  byProject: Map<string, Session>;
+}
 
-/** `<component id>?shaker_variant=<n>`: a specialized copy of a component. */
+const sessions: Sessions = ((globalThis as { [key: symbol]: Sessions | undefined })[
+  Symbol.for('svelte-shaker.sessions')
+] ??= { byConfig: new WeakMap(), byProject: new Map() });
+
+/** `<component id>?shaker_variant=<n>`, how the engine names a specialized component. */
 const VARIANT_QUERY = 'shaker_variant';
-const VARIANT_ID = new RegExp(`^(.*)([?&])${VARIANT_QUERY}=(\\d+)$`, 's');
+const VARIANT_SPECIFIER = new RegExp(`^(.*)\\?${VARIANT_QUERY}=(\\d+)$`, 's');
 
-/** How vite-plugin-svelte names the stylesheet a compiled component imports. */
-const STYLE_QUERY = 'svelte&type=style&lang.css';
-const STYLE_ID = new RegExp(`^(.*)[?&]${STYLE_QUERY.replace('.', '\\.')}$`, 's');
+/** The stylesheet module a compiled component imports, as vite-plugin-svelte names it. */
+const STYLE_ID = /[?&]svelte&type=style&lang\.css$/;
 
 /** The specifier the engine writes into a call site, given its `<id>::v<n>` variant id. */
 function variantSpecifier(variantId: string): string {
@@ -405,11 +398,16 @@ function variantSpecifier(variantId: string): string {
   return `${variantId.slice(0, at)}?${VARIANT_QUERY}=${variantId.slice(at + 3)}`;
 }
 
-/** That specifier as a module id: the engine's component id replaced by the bundler's. */
-function variantModuleId(specifier: string, moduleIds: Map<ComponentId, ModuleId>): ModuleId {
-  const [, component, , n] = VARIANT_ID.exec(specifier)!;
-  const id = moduleIds.get(component!)!;
-  return `${id}${id.includes('?') ? '&' : '?'}${VARIANT_QUERY}=${n}`;
+/**
+ * The module a specialized component becomes: `Button.shaker_variant_1.svelte`, a sibling
+ * of the real file.  Other plugins then treat it as the component it is, by extension, and
+ * the Svelte plugin gives it a stylesheet and a scoping class of its own.  Under a shared
+ * class, the rules two variants have in common would be emitted twice, and the second copy
+ * would override the first one's modifiers.
+ */
+function variantModuleId(original: ModuleId, n: string): ModuleId {
+  const [, file, extension, query] = /^([^?]*?)(\.[^./\\?]*)?(\?.*)?$/s.exec(original)!;
+  return `${file}.${VARIANT_QUERY}_${n}${extension ?? ''}${query ?? ''}`;
 }
 
 /**
@@ -434,17 +432,24 @@ export function shaker(options: ShakerOptions = {}): Plugin {
 
   const log = (msg: string): void => config.logger.info(`[svelte-shaker] ${msg}`);
   const warn = (msg: string): void => config.logger.warn(`[svelte-shaker] ${msg}`);
-  const sessionKey = (): string => JSON.stringify([config.root, options]);
   const isKit = (): boolean => config.plugins.some((p) => p.name === KIT_COMPILE_PLUGIN);
+  const projectKey = (): string => JSON.stringify([config.root, options]);
+  const findSession = (): Session | undefined =>
+    isKit() ? sessions.byProject.get(projectKey()) : sessions.byConfig.get(config.inlineConfig);
+  const dropSession = (): void => {
+    if (isKit()) sessions.byProject.delete(projectKey());
+    else sessions.byConfig.delete(config.inlineConfig);
+  };
   const openSession = (environment: string | null): Session => {
     const opened: Session = {
       mode: 'capture',
       environment,
       environments: [],
       plan: null,
-      closed: new Set(),
+      started: new Set(),
     };
-    sessions.set(sessionKey(), opened);
+    if (isKit()) sessions.byProject.set(projectKey(), opened);
+    else sessions.byConfig.set(config.inlineConfig, opened);
     return opened;
   };
 
@@ -552,10 +557,12 @@ export function shaker(options: ShakerOptions = {}): Plugin {
       if (output !== code) plan.changed.set(id, output);
     }
     for (const [specifier, code] of shaken.variants) {
-      const id = variantModuleId(specifier, moduleIds);
+      const [, component, n] = VARIANT_SPECIFIER.exec(specifier)!;
+      const original = moduleIds.get(component!)!;
+      const id = variantModuleId(original, n!);
       plan.variantIds.set(specifier, id);
       plan.variants.set(id, code);
-      plan.originals.set(id, VARIANT_ID.exec(id)![1]!);
+      plan.originals.set(id, original);
     }
     reportSizes(outputs, (id) => sources.get(id)!, config.root, options.verbose === true, log);
     return plan.changed.size === 0 ? null : plan;
@@ -599,7 +606,7 @@ export function shaker(options: ShakerOptions = {}): Plugin {
       own.plan = makePlan(own.environments);
     } catch (error) {
       // Nothing was decided, so the next build must not join this session.
-      sessions.delete(sessionKey());
+      dropSession();
       throw error;
     }
   };
@@ -629,11 +636,13 @@ export function shaker(options: ShakerOptions = {}): Plugin {
 
   /** The session `environment`'s build belongs to, if it was opened before it. */
   const joinSession = (environment: Environment): Session | undefined => {
-    const open = sessions.get(sessionKey());
-    if (!open || open.closed.has(environment.name)) return undefined;
+    const open = findSession();
+    if (!open || open.started.has(environment.name)) return undefined;
     // SvelteKit 2 builds the client from inside the server's build.
-    if (open.environment === null || isKit()) return open;
-    return open.environment === environment.name ? open : undefined;
+    if (open.environment !== null && open.environment !== environment.name && !isKit())
+      return undefined;
+    if (open.mode === 'apply') open.started.add(environment.name);
+    return open;
   };
 
   const isCaptureOver = (environment: Environment, seen: CapturedEnvironment[]): boolean => {
@@ -668,7 +677,7 @@ export function shaker(options: ShakerOptions = {}): Plugin {
       // its compile step.
       plugin.transform.filter = svelteApi.filter;
       if (captureFile !== undefined) {
-        const finish = (): never => finishCapture(sessions.get(sessionKey())?.environments ?? []);
+        const finish = (): never => finishCapture(findSession()?.environments ?? []);
         finishBeforeAdapter(resolved, finish);
         onBuildEnd(finish);
       }
@@ -706,26 +715,18 @@ export function shaker(options: ShakerOptions = {}): Plugin {
         if (variant !== undefined) return variant;
         const original = importer && session?.plan?.originals.get(importer);
         if (!original) return null;
-        // Every variant asks for its stylesheet by the component's file name, which would
-        // find the base component's — absent when all call sites were specialized.
-        if (STYLE_ID.test(source)) return `${importer}&${STYLE_QUERY}`;
-        // Anything else a variant imports is what the component it was made from imports.
+        // The stylesheet is the variant's own.  Anything else it imports is what the
+        // component it was made from imports.
+        if (STYLE_ID.test(source)) return null;
         return this.resolve(source, original, { ...resolveOptions, skipSelf: true });
       },
     },
 
     load: {
       order: 'pre',
-      handler(id) {
-        const { variants } = session?.plan ?? {};
-        // Only a placeholder: `transform` swaps in the specialized source after the
-        // preprocessors, which have already run on what it was made from.
-        if (variants?.has(id)) return '';
-        const owner = STYLE_ID.exec(id)?.[1];
-        return owner !== undefined && variants?.has(owner)
-          ? loadStyle(owner, this.getModuleInfo(owner)?.meta['svelte'] as SvelteMeta)
-          : null;
-      },
+      // `transform` puts this source back in place after the preprocessors, which have
+      // already run on what it was made from.
+      handler: (id) => session?.plan?.variants.get(id) ?? null,
     },
 
     transform: {
@@ -759,7 +760,7 @@ export function shaker(options: ShakerOptions = {}): Plugin {
     async buildEnd(error) {
       const { environment } = this;
       if (error) {
-        sessions.delete(sessionKey());
+        dropSession();
         return;
       }
       const recorded = rehearsed(environment);
@@ -792,10 +793,6 @@ export function shaker(options: ShakerOptions = {}): Plugin {
       }
       const regressions = graphRegressions(rehearsed(environment)!, seen);
       if (regressions.length > 0) this.error(mismatch(regressions));
-    },
-
-    closeBundle() {
-      if (session?.mode === 'apply') session.closed.add(this.environment.name);
     },
   } satisfies Plugin;
   return plugin;

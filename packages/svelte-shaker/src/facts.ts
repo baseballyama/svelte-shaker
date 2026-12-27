@@ -66,6 +66,15 @@ export function extractSvelteFacts(ast: Root): SvelteFacts {
   for (const stmt of ast.instance?.content?.body ?? []) {
     if (stmt.type === 'ImportDeclaration') facts.imports.push(...bindingsOf(stmt));
   }
+  // `export { Child }` hands an import to whoever binds this component's instance.
+  const exported = new Set(
+    (ast.instance?.content?.body ?? [])
+      .filter((stmt) => stmt.type === 'ExportNamedDeclaration')
+      .flatMap((stmt) => (stmt.specifiers ?? []).map((spec) => nameOf(spec.local))),
+  );
+  for (const { local, source } of facts.imports) {
+    if (exported.has(local)) facts.untrackedSources.push(source);
+  }
   for (const stmt of ast.module?.content?.body ?? []) {
     const source = sourceOf(stmt);
     if (source !== undefined) facts.untrackedSources.push(source);
