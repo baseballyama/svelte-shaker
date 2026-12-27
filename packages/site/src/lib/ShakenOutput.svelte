@@ -38,7 +38,7 @@
       <div class="empty">Fix the error above to see the result.</div>
     {:else}
       {#each diffs as fd (fd.name)}
-        <div class="file" class:dim={!fd.changed && !fd.dropped}>
+        <div class={['file', { dim: !fd.changed && !fd.dropped }]}>
           <div class="file-name">
             {#if fd.dropped}<s>{fd.name}</s><span class="droptag">
                 not in the bundle

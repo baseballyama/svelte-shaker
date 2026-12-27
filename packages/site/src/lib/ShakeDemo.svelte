@@ -42,7 +42,7 @@
   });
 </script>
 
-<div class="demo" class:shaken>
+<div class={['demo', { shaken }]}>
   <section class="pane app">
     <h2>App.svelte</h2>
     <pre>{`<script>\n  ${IMPORT}\n</script>`}</pre>
@@ -64,7 +64,7 @@
 
   <div class="middle">
     <img
-      class:shaking
+      class={{ shaking }}
       src="{base}/logo.png"
       alt="A cartoon Svelte logo shaking a cocktail shaker"
       width="600"
@@ -97,7 +97,7 @@
         {/each}
       </div>
     </section>
-    <section class="pane spinner-file" class:dropped={current.spinnerDropped}>
+    <section class={['pane spinner-file', { dropped: current.spinnerDropped }]}>
       <h2>Spinner.svelte</h2>
       <pre>{SPINNER.split('\n').slice(0, 3).join('\n')}</pre>
     </section>

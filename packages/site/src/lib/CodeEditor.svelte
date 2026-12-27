@@ -50,7 +50,7 @@
   }
 </script>
 
-<div class="code-edit" class:ready>
+<div class={['code-edit', { ready }]}>
   <!-- `html` only ever comes from `highlightSvelte`, which feeds shiki plain
        source text and gets back HTML with that text already entity-escaped —
        never raw user-supplied markup, so `{@html}` here is safe. -->
