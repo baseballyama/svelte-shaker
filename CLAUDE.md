@@ -20,8 +20,8 @@ a transform is safe, it leaves the code untouched (bails). See
 - **Language**: TypeScript (ESM, `strict` via `@tsconfig/strictest`).
 - **Repo**: pnpm workspace monorepo (`pnpm@9`, Node `>=22`).
 - **Engine runtime deps**: `magic-string`, `zimmerframe`. Peer: `svelte@^5`.
-- **Build**: Rollup. **Test**: Vitest. **Lint**: oxlint. **Format**: oxfmt.
-  **Types**: `tsc --noEmit`.
+- **Build**: Rollup. **Test**: Vitest. **Lint**, **format** and **types**: `rsvelte`
+  (`@rsvelte/cli`; reads `.oxlintrc.json` and `.oxfmtrc.json`, covers `.svelte`).
 - **Release**: Changesets → npm, published from GitHub Actions via OIDC
   (`.github/workflows/release.yml`).
 
@@ -45,9 +45,9 @@ the Engine.
 ```sh
 pnpm build           # build the engine (rollup -c) — needed before typecheck
 pnpm test            # vitest run (engine)
-pnpm typecheck       # tsc --noEmit
-pnpm lint            # oxlint
-pnpm format:fix      # oxfmt . (write)   /  pnpm format:check to verify
+pnpm typecheck       # rsvelte typecheck, then `check` in each package with .svelte files
+pnpm lint            # rsvelte lint
+pnpm format:fix      # rsvelte format . (write)   /  pnpm format:check to verify
 pnpm all:check       # typecheck + lint + format:check
 ```
 
@@ -59,7 +59,7 @@ pnpm all:check       # typecheck + lint + format:check
   this — extend them when you add a transform.
 - **Golden fixtures are byte-exact.** `packages/svelte-shaker/tests/fixtures/**`
   is compared verbatim; never reformat or hand-edit expected output to make a
-  test pass. oxfmt and oxlint are configured to ignore that tree.
+  test pass. rsvelte is configured to ignore that tree.
 - **Build-only by design.** The engine runs in `vite build`, not dev/HMR
   (whole-program analysis is incompatible with HMR locality). Dev is a
   pass-through.

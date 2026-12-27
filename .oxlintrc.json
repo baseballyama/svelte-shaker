@@ -1,5 +1,4 @@
 {
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
   "plugins": ["typescript", "unicorn", "oxc"],
   "categories": {
     "correctness": "error"
@@ -12,7 +11,6 @@
   "ignorePatterns": [
     "**/dist/**",
     "**/.shaker-tmp*/**",
-    "packages/site/**",
     "packages/svelte-shaker/tests/fixtures/**",
     "packages/svelte-shaker/engine-rs/**"
   ]

@@ -59,11 +59,9 @@
         <h3>Before</h3>
         <div class="tabs">
           {#each fileNames as name (name)}
-            <button
-              class="tab"
-              class:on={activeFile === name}
-              onclick={() => (activeFile = name)}>{name}</button
-            >
+            <button class="tab" class:on={activeFile === name} onclick={() => (activeFile = name)}>
+              {name}
+            </button>
           {/each}
         </div>
       </div>

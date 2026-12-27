@@ -36,7 +36,9 @@ export default defineConfig({
     <CopyCode code={CONFIG} />
     <p>
       Needs Svelte 5 with runes.
-      <a href="https://github.com/baseballyama/svelte-shaker/blob/main/docs/guide.md">Read the guide</a>
+      <a href="https://github.com/baseballyama/svelte-shaker/blob/main/docs/guide.md">
+        Read the guide
+      </a>
     </p>
   </section>
 

@@ -1,11 +1,7 @@
 // Runs the svelte-shaker engine entirely in the browser over an in-memory file
 // map, then measures the result by compiling the *reachable* components with
 // svelte/compiler and summing bytes — so the bundle-size win is real, not faked.
-import {
-  svelteShakerWithMono,
-  analyze,
-  type ComponentId,
-} from 'svelte-shaker';
+import { svelteShakerWithMono, analyze, type ComponentId } from 'svelte-shaker';
 import { compile, parse } from 'svelte/compiler';
 
 export type Files = Record<string, string>; // 'App.svelte' -> source
@@ -177,8 +173,7 @@ function walk(node: any, visit: (n: any) => void): void {
     if (key === 'type' || key === 'start' || key === 'end') continue;
     const v = node[key];
     if (Array.isArray(v)) for (const c of v) walk(c, visit);
-    else if (v && typeof v === 'object' && typeof v.type === 'string')
-      walk(v, visit);
+    else if (v && typeof v === 'object' && typeof v.type === 'string') walk(v, visit);
   }
 }
 

@@ -62,8 +62,7 @@
     {value}
     {oninput}
     {onkeydown}
-    onscroll={syncScroll}
-  ></textarea>
+    onscroll={syncScroll}></textarea>
 </div>
 
 <style>

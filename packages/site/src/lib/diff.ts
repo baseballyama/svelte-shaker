@@ -11,14 +11,11 @@ export function diffLines(before: string, after: string): DiffLine[] {
   const m = a.length;
   const n = b.length;
   const dp: number[][] = Array.from({ length: m + 1 }, () =>
-    new Array(n + 1).fill(0),
+    Array.from({ length: n + 1 }, () => 0),
   );
   for (let i = m - 1; i >= 0; i--)
     for (let j = n - 1; j >= 0; j--)
-      dp[i]![j] =
-        a[i] === b[j]
-          ? dp[i + 1]![j + 1]! + 1
-          : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+      dp[i]![j] = a[i] === b[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
 
   const out: DiffLine[] = [];
   let i = 0;
@@ -45,7 +42,7 @@ export function diffLines(before: string, after: string): DiffLine[] {
 /** Collapse long runs of unchanged lines into a fold marker for readability. */
 export function collapse(lines: DiffLine[], context = 2): DiffLine[] {
   const changed = lines.map((l) => l.kind !== 'keep');
-  const keep = new Array(lines.length).fill(false);
+  const keep = lines.map(() => false);
   for (let i = 0; i < lines.length; i++) {
     if (changed[i])
       for (let k = -context; k <= context; k++)

@@ -58,9 +58,6 @@ jobs:
       - name: E2E differential SSR test
         run: pnpm --filter e2e test
 
-      - name: Check site (@rsvelte/svelte-check)
-        run: pnpm --filter site check
-
       - name: Build playground site (rsvelte compiler + self-dogfooded shake)
         run: pnpm --filter site build
 

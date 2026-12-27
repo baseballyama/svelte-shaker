@@ -1,11 +1,11 @@
 {
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "lint": "oxlint",
-    "lint:fix": "oxlint --fix",
-    "format:check": "oxfmt --check .",
-    "format:fix": "oxfmt .",
+    "typecheck": "rsvelte typecheck && pnpm -r check",
+    "lint": "rsvelte lint",
+    "lint:fix": "rsvelte lint --fix",
+    "format:check": "rsvelte format --check .",
+    "format:fix": "rsvelte format .",
     "build": "pnpm --filter svelte-shaker build",
     "test": "pnpm --filter svelte-shaker test",
     "release": "changeset publish",
@@ -14,10 +14,10 @@
   },
   "devDependencies": {
     "@changesets/cli": "2.31.1",
+    "@rsvelte/cli": "0.12.0",
     "@tsconfig/strictest": "2.0.8",
     "@types/node": "24.19.2",
-    "oxfmt": "0.75.0",
-    "oxlint": "1.90.0",
+    "tsrs": "7.1.0",
     "typescript": "7.0.2",
     "vitest": "4.1.12"
   },

@@ -228,7 +228,7 @@ const REMOVED_OPTIONS: Record<string, string> = {
 /**
  * Every key {@link ShakerOptions} accepts.  The `satisfies` is the point of the
  * table: adding an option to the interface without listing it here fails
- * `tsc --noEmit`, so the accept-list can never drift behind the type and start
+ * `pnpm typecheck`, so the accept-list can never drift behind the type and start
  * rejecting a valid config.
  */
 const KNOWN_OPTIONS = {

@@ -36,7 +36,13 @@
         {#each NODES as node}
           {@const parent = node.parent === undefined ? undefined : NODES[node.parent]}
           {#if parent && !(node.unused && step === 2)}
-            <line class={lookOf(node, unused)} x1={parent.x} y1={parent.y} x2={node.x} y2={node.y} />
+            <line
+              class={lookOf(node, unused)}
+              x1={parent.x}
+              y1={parent.y}
+              x2={node.x}
+              y2={node.y}
+            />
           {/if}
         {/each}
         {#each NODES as node, i}
