@@ -45,10 +45,11 @@ export interface MonoBinding {
 }
 
 /**
- * Inject one `import` per (owner, variant) and rewrite each bound site's tag name
- * to the imported local, removing the frozen-prop attributes.  A fresh local name
- * `<Child>__shaker_v<n>` is derived from the original tag and the variant index so
- * distinct variants of the same child never collide within one owner.
+ * Inject one `import` per (owner, variant), right after the import of the component it
+ * replaces, and rewrite each bound site's tag name to the imported local, removing the
+ * frozen-prop attributes.  A fresh local name `<Child>__shaker_v<n>` is derived from the
+ * original tag and the variant index so distinct variants of the same child never
+ * collide within one owner.
  */
 function rewriteBoundCallSites(
   models: Map<ComponentId, FileModel>,
@@ -57,7 +58,7 @@ function rewriteBoundCallSites(
   strings: Map<ComponentId, MagicString>,
 ): void {
   // Group bindings by owner; within an owner, assign each variant id a fresh
-  // local import name and remember the imports to inject.
+  // local import name.
   const byOwner = new Map<ComponentId, MonoBinding[]>();
   for (const b of bindings) {
     const list = byOwner.get(b.owner);
@@ -71,21 +72,20 @@ function rewriteBoundCallSites(
     if (!model || !s) continue;
 
     const localFor = new Map<string, string>(); // variantId -> local import name
-    const importsToAdd: Array<{ local: string; spec: string }> = [];
     let counter = 0;
 
     for (const b of list) {
-      const original = b.node.name ?? 'Cmp';
+      const original = b.node.name!;
       let local = localFor.get(b.variantId);
       if (local === undefined) {
         local = `${original}__shaker_v${counter++}`;
         localFor.set(b.variantId, local);
-        importsToAdd.push({ local, spec: variantImport(b.variantId) });
+        const spec = JSON.stringify(variantImport(b.variantId));
+        // `monomorphize` binds only sites whose import it found.
+        s.appendLeft(importOf(model, original)!.end, `\n  import ${local} from ${spec};`);
       }
       rewriteOneSite(model.code, b.node, local, b.foldedProps, s);
     }
-
-    if (importsToAdd.length > 0) injectImports(model, importsToAdd, s);
   }
 }
 
@@ -124,30 +124,13 @@ function rewriteOneSite(
 }
 
 /**
- * Append the variant imports to the owner's instance `<script>` (or prepend a
- * fresh `<script>` block when the component has none).  Appending after the last
- * existing statement keeps the original imports intact and positions stable.
+ * The instance script's import that binds `tag`, whose place a specialized copy takes so
+ * that modules and stylesheets keep their order.  A member tag (`<ns.Child/>`) has none:
+ * its namespace import brings in every other member too.
  */
-function injectImports(
-  model: FileModel,
-  imports: Array<{ local: string; spec: string }>,
-  s: MagicString,
-): void {
-  const lines = imports
-    .map((i) => `  import ${i.local} from ${JSON.stringify(i.spec)};`)
-    .join('\n');
-  const instance = model.ast.instance;
-  const body = instance?.content?.body ?? [];
-  if (instance && body.length > 0) {
-    const last = body[body.length - 1]!;
-    s.appendLeft(last.end, `\n${lines}`);
-    return;
-  }
-  if (instance && instance.content) {
-    // Empty `<script>`: insert at the program start.
-    s.appendLeft(instance.content.start, `\n${lines}\n`);
-    return;
-  }
-  // No instance script at all: prepend a fresh one before everything.
-  s.prepend(`<script>\n${lines}\n</script>\n`);
+export function importOf(owner: FileModel, tag: string): AnyNode | undefined {
+  return owner.ast.instance?.content?.body?.find(
+    (stmt) =>
+      stmt.type === 'ImportDeclaration' && stmt.specifiers?.some((s) => s.local?.name === tag),
+  );
 }

@@ -33,6 +33,8 @@ export interface CallSite {
    * set this — only an opaque spread, which may set any prop, does (docs §4.1).
    */
   hadSpread: boolean;
+  /** Every name an expanded object-literal spread writes, overridden or not. */
+  spreadNames: Set<string>;
   /**
    * Last-write-wins explicit props at this site, keyed by prop name.  A non-prop
    * attribute the parser still typed as an `Attribute` (`--css-var`, an unknown
@@ -49,6 +51,9 @@ export interface CallSite {
    * `undefined` for callers that read a site outside the graph fixpoint (mono).
    */
   owner?: ComponentId | undefined;
+  /** The site sits in a span the owner's transform re-emits in one piece, so its
+   * attributes stay as written. */
+  frozen?: boolean | undefined;
 }
 
 /**
@@ -77,7 +82,7 @@ export type OwnerEnv = (owner: ComponentId | undefined) => OwnerFoldEnv;
  * both contributes those literals AND does not poison props it cannot set (docs
  * §4.1, "{...obj} が object literal ならキー展開").
  */
-export function readCallSite(component: AnyNode, owner?: ComponentId): CallSite {
+export function readCallSite(component: AnyNode, owner?: ComponentId, frozen = false): CallSite {
   const attrs = component.attributes ?? [];
   // Only spreads we CANNOT expand are opaque (may set any prop).  Classify first
   // so `afterLastSpread` is measured against the last *unknown* spread, not a
@@ -89,6 +94,7 @@ export function readCallSite(component: AnyNode, owner?: ComponentId): CallSite 
   }
 
   const explicit = new Map<string, ExplicitProp>();
+  const spreadNames = new Set<string>();
   for (let i = 0; i < attrs.length; i++) {
     const attr = attrs[i]!;
     if (attr.type === 'SpreadAttribute') {
@@ -98,6 +104,7 @@ export function readCallSite(component: AnyNode, owner?: ComponentId): CallSite 
       const entries = knownSpreadEntries(attr);
       if (entries) {
         for (const [name, value] of entries) {
+          spreadNames.add(name);
           explicit.set(
             name,
             value.known
@@ -144,7 +151,7 @@ export function readCallSite(component: AnyNode, owner?: ComponentId): CallSite 
     explicit.set(name, dynamicWrite(attrs.length, lastSpreadIndex));
   }
 
-  return { hadSpread: lastSpreadIndex >= 0, explicit, owner };
+  return { hadSpread: lastSpreadIndex >= 0, spreadNames, explicit, owner, frozen };
 }
 
 /**
@@ -294,15 +301,18 @@ function literalAttrValue(value: unknown): { known: true; value: Literal } | { k
  * PropValueSet} (docs §2.2).  Partial bail (docs §4.1): a prop is `top` as soon
  * as ANY site has a spread but does not pass it *explicitly after that spread*,
  * because the spread may then silently set it.  Sites with no spread that omit
- * the prop contribute its default value.
+ * the prop contribute its default value, and so does a site that passes
+ * `undefined` (see {@link receivedValue}).
  */
 export function valueSetFor(decl: PropDecl, sites: CallSite[], ownerEnv: OwnerEnv): PropValueSet {
   const values: Literal[] = [];
   let dynamic = false;
   let top = false;
 
-  const add = (v: Literal) => {
-    if (!values.some((x) => Object.is(x, v))) values.push(v);
+  const add = (passed: Literal) => {
+    const received = receivedValue(decl, passed);
+    if (!received.known) dynamic = true;
+    else if (!values.some((x) => Object.is(x, received.value))) values.push(received.value);
   };
 
   for (const site of sites) {
@@ -344,13 +354,37 @@ export function valueSetFor(decl: PropDecl, sites: CallSite[], ownerEnv: OwnerEn
       top = true;
       continue;
     }
-    // No spread and not explicit here -> the prop falls back to its default.
-    const def = literalDefault(decl.defaultExpr);
-    if (def.known) add(def.value);
-    else dynamic = true; // non-literal / unevaluable default -> cannot fold
+    // No spread and not explicit here -> the prop is `undefined` at this site.
+    add(undefined);
   }
 
   return { values, dynamic, top };
+}
+
+/**
+ * What the child's binding holds when a site passes `passed`.  Destructuring runs the
+ * default for `undefined` — omitted or written out, but not for `null` — so the value
+ * is the default's, or unknown when the default is not a literal (`$bindable(…)`, a
+ * call).
+ */
+export function receivedValue(
+  decl: PropDecl,
+  passed: Literal,
+): { known: true; value: Literal } | { known: false } {
+  return passed === undefined ? literalDefault(decl.defaultExpr) : { known: true, value: passed };
+}
+
+/**
+ * Whether `site` still passes `name` after its attribute is removed, or cannot have it
+ * removed at all.  A child that then drops `name` from `$props()` would find it in its
+ * `...rest`.
+ */
+export function keepsPassing(site: CallSite, name: string, ownerEnv: OwnerEnv): boolean {
+  if (site.hadSpread || site.spreadNames.has(name)) return true;
+  const explicit = site.explicit.get(name);
+  if (!explicit) return false;
+  if (site.frozen) return true;
+  return explicit.dynamic && !evaluate(explicit.expr, ownerEnv(site.owner).fold).known;
 }
 
 function literalDefault(

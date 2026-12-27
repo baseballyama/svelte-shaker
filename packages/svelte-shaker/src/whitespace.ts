@@ -20,7 +20,12 @@ export interface ChainContext {
   /** The content-model parent element the seam lands in (`null` = text allowed),
    * used to suppress the `{" "}` compensation where text children are invalid. */
   element: string | null;
+  /** The chain is direct content of a component, which passes it on as `children`. */
+  inComponent: boolean;
 }
+
+/** A chain that renders nothing yet still counts as content of a component. */
+const CONTENT_PLACEHOLDER = '{#if false}{/if}';
 
 /**
  * Delete a chain that renders nothing, compensating the seam so the RENDERED
@@ -34,6 +39,10 @@ export interface ChainContext {
  * under preserved whitespace — there plain deletion is byte-exact — nor inside a
  * text-free parent (`<tr>`, `<tbody>`, …), where Svelte rejects the `{" "}` text
  * child outright and the whitespace rendered nothing to begin with.
+ *
+ * A component receives `children` as soon as its body holds any content, even an
+ * `{#if}` that renders nothing, and may test for it.  When the chain is all that
+ * certainly makes the body non-empty, a placeholder takes its place.
  */
 export function removeChain(
   removed: Span[],
@@ -43,6 +52,11 @@ export function removeChain(
   dead: Span[],
   ctx: ChainContext,
 ): void {
+  if (ctx.inComponent && !hasOtherContent(ctx, code)) {
+    s.overwrite(span[0], span[1], CONTENT_PLACEHOLDER);
+    dead.push(span);
+    return;
+  }
   if (!ctx.preserve && !isTextFreeParent(ctx.element) && ctx.parent?.nodes && ctx.index >= 0) {
     const seam = analyzeSeam(ctx.parent.nodes, ctx.index, span, code, dead);
     if (seam) {
@@ -55,6 +69,31 @@ export function removeChain(
     s.remove(a, b);
     dead.push([a, b]);
   }
+}
+
+/** Does a sibling of the chain certainly make the component's body non-empty?  Another
+ * `{#if}` may be removed too, so it does not. */
+function hasOtherContent(ctx: ChainContext, code: string): boolean {
+  return (ctx.parent?.nodes ?? []).some(
+    (node) => node.type !== 'IfBlock' && isImplicitContent(node, code),
+  );
+}
+
+/** Nodes that render nothing, or belong to something other than the default slot. */
+const NOT_CONTENT = new Set(['Comment', 'SnippetBlock', 'ConstTag', 'DeclarationTag', 'DebugTag']);
+
+/** Does this direct child of a component give it `children`?  Errs towards "no" (a
+ * needless placeholder renders nothing). */
+export function isImplicitContent(node: AnyNode, code: string): boolean {
+  if (NOT_CONTENT.has(node.type) || isWhitespaceText(node, code)) return false;
+  return !(node.attributes ?? []).some((a) => a.type === 'Attribute' && a.name === 'slot');
+}
+
+/** Node types whose direct content is passed on as `children`. */
+const COMPONENTS = new Set(['Component', 'SvelteComponent', 'SvelteSelf']);
+
+export function isComponent(node: AnyNode | null): boolean {
+  return node !== null && COMPONENTS.has(node.type);
 }
 
 /**

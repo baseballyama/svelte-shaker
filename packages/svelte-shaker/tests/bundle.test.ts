@@ -76,8 +76,8 @@ async function buildBytes(root: string, pre: unknown[]): Promise<number> {
 /** Build the same app three ways (control / narrowed / mono) and size each. */
 async function benchAll(root: string): Promise<Sizes> {
   const control = await buildBytes(root, []);
-  const narrowed = await buildBytes(root, [shaker({ entries: ['.'], monomorphize: false })]);
-  const mono = await buildBytes(root, [shaker({ entries: ['.'] })]);
+  const narrowed = await buildBytes(root, [shaker({ monomorphize: false })]);
+  const mono = await buildBytes(root, [shaker()]);
   return { control, narrowed, mono };
 }
 
@@ -186,8 +186,8 @@ describe('vite-plugin-svelte-shaker / monomorphization BYTE BENCH (the ground tr
     // The marker is the visible proof Heavy is in/out of the bundle.  value-set
     // narrowing keeps it (cannot kill the correlated `{#if}`); monomorphization
     // drops it (orphaned module).
-    const codeNarrowed = await buildCode(APP_A, [shaker({ entries: ['.'], monomorphize: false })]);
-    const codeMono = await buildCode(APP_A, [shaker({ entries: ['.'] })]);
+    const codeNarrowed = await buildCode(APP_A, [shaker({ monomorphize: false })]);
+    const codeMono = await buildCode(APP_A, [shaker()]);
     expect(codeNarrowed).toContain(HEAVY_MARK);
     expect(codeMono).not.toContain(HEAVY_MARK);
 

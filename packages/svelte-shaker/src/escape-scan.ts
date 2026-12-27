@@ -151,7 +151,7 @@ async function collectModuleEscapes(
  * extension), so it is returned in `unmatched` for the caller to surface rather
  * than being a silent no-op that leaves the intended component unpreserved.
  */
-function partitionPreserve(
+export function partitionPreserve(
   preserve: string[] | undefined,
   root: string,
   components: Iterable<ComponentId>,

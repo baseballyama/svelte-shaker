@@ -107,6 +107,8 @@ fn build_models_with_escapes(files: &[ShakeFile], config: &Value) -> (Vec<Model>
     }
     // Consumers outside the `.svelte` graph escape too (analyze.ts §4.2).
     stamp_module_escapes(&mut models, config);
+    stamp_shake_only_bails(&mut models);
+    stamp_hidden_transitions(&mut models);
     (models, code_by_id)
 }
 
@@ -292,7 +294,7 @@ mod tests {
             "props": props.map(|p| p.iter().map(|d| d.name.clone()).collect::<Vec<_>>()).unwrap_or_default(),
             "hasRestProp": m.props_info.as_ref().is_some_and(|p| p.has_rest),
             "shadowed": sorted(m.shadowed.into_iter().collect()),
-            "debug": sorted(m.debug.into_iter().collect()),
+            "debug": sorted(m.pinned.into_iter().collect()),
             "written": sorted(m.written.into_iter().collect()),
             "implicitReads": sorted(m.implicit_reads.into_keys().collect()),
             "bail": m.bail_reasons,

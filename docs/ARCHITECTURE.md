@@ -233,7 +233,8 @@ value-set narrowing で削った後、`<Button variant="primary">` の**呼び�
 >   （`afterLastSpread` かつ非 `dynamic`、§4.1 の部分 bail と同条件）。bail 済みコンポーネント
 >   （escape/barrel/accessors）・shadow される prop・`{@debug}` prop・constant fold で既に畳んだ prop・
 >   識別子を経ずに暗黙に読まれる prop（`$store`・`<Name/>`/`<name.X/>`・`use:`/`transition:`/`animate:`）は
->   特殊化しない。residual は **unused-prop fold / constant fold / value-set narrowing と同一の監査済み
+>   特殊化しない。`<script module>` に import / 再 export / 型以外の文を持つ子も、複製ごとに状態が分かれるので
+>   特殊化しない。`...rest` を持つ子は、frozen prop を宣言に残したまま分岐だけを畳む。residual は **unused-prop fold / constant fold / value-set narrowing と同一の監査済み
 >   ボディパイプライン**（`shakeBody`）で生成し、monomorphization は fold 環境を増やすだけ。
 > - **絶対に肥大しない（net-win ゲート）**：上記 1–4 の all-sites-or-nothing ＋ 測定ベース `Σ_spec < Σ_base`
 >   判定。`Σ_spec` の到達性は「C の全入辺を全 variant に展開」する**健全な上界**なので、迷えば**特殊化を見送る**
@@ -248,7 +249,8 @@ value-set narrowing で削った後、`<Button variant="primary">` の**呼び�
 > - **配線（Vite Shell）**：variant は **元の子ファイルパス + `?shaker_variant=<n>` クエリ**の仮想
 >   リクエストとして公開する（相対 import が無特殊化の子と同一に解決される）。Shell の `resolveId`/`load`
 >   が residual を供給し、所有側ソースの該当 `<Child …>` を variant import へ張り替え、frozen 属性のみ除去
->   （`{...spread}` 等は保持）。差分 SSR で「発生する値について観測等価」をテストで保証
+>   （`{...spread}` 等は保持）。variant の import は元の子の import の直後に置き、モジュールとスタイルシートの順序を保つ。
+>   その import を特定できない（`<ns.Child/>` など）か、サイトが畳んだアームの中にあるなら、その子は特殊化しない。差分 SSR で「発生する値について観測等価」をテストで保証
 >   （`tests/mono.test.ts`：相関条件で Heavy をモジュールごと消す + 純減ゲートが素のインライン variant を
 >   却下する + monomorphization OFF byte 一致 + 差分 SSR 等価 + dedup + all-sites cap + bail + e2e で
 >   monomorphization バンドル ≤ value-set narrowing）。
@@ -275,9 +277,19 @@ value-set narrowing で削った後、`<Button variant="primary">` の**呼び�
 | **コールサイトの非 prop 属性** `<Comp --accent="red" my:directive />`                          | その属性のみ                 | prop ではないので reverse 除去の対象外。`--*` は `$.css_props` が `<svelte-css-wrapper>` 要素を描画する**マークアップ**、未知 namespace の `ns:x` はパーサが Directive 化しない生の属性（既知 prefix のみ Directive 化）でプリプロセッサ向けマーカー。コンポーネント自体は通常どおり shake する（escape ではない） |
 | **`<svelte:options accessors />` / `customElement`**                                           | コンポーネント全体           | props が公開 getter/setter・要素属性になり外部設定され得る → **完全 bail**                                                                                         |
 | **escape**（`<svelte:component this={X}>` / コンポーネントを値として代入・関数渡し・配列格納） | コンポーネント全体           | 漏れた先の使われ方を追うのはポイント解析が必要で割に合わない → **完全 bail**（簡易 escape 解析で検知）                                                             |
+| **DOM を直接触るコード**（`<style>` を持つコンポーネントが `classList` / `className` / `setAttribute` / `removeAttribute` / `toggleAttribute` / `dataset` を読む） | コンポーネント全体 | 属性を静的に畳むと、Svelte 自身の CSS 刈り込みが「一致しない」と判断してしまう → **完全 bail** |
+| **owner が同名を別に束縛するタグ**（`{#each list as Widget}<Widget/>`） | 子コンポーネント全体 | スコープを追わないので、そのタグが別物の可能性を否定できない → 子を **完全 bail** |
 
 - **副作用の保存**（横断原則）：値が未使用でも観測可能な副作用（`$effect` / 純粋性不明な関数呼び出し）
   を持つコードは削らない。純粋かつ未使用と証明できた場合のみ除去。
+- **明示的な `undefined`**：分割代入は `undefined` に対しても既定値を使う。よって `prop={undefined}`（forward した値や
+  spread の中の `undefined` も同じ）は「渡さない」と同じく既定値を値集合に加え、既定値がリテラルでなければ
+  dynamic とする。`null` は既定値を起動しない。
+- **束縛・書き込み・公開**：prop 名がどこかで束縛し直される（分割代入、class / 関数式の名前、`catch`、テンプレート式や
+  `{const …}` の中を含む）、書き込まれる（`bind:x={v!}`、`for (v of …)` を含む）、または `export { prop }` される場合、
+  その prop は畳まない。スコープは追わず、名前の一致だけで保守的に判定する。
+- **`...rest` への漏れ**：畳んだ prop を `$props()` から落とすと、その値をまだ渡しているサイト（spread、書き換えられない
+  位置の属性）の値が `...rest` に流れ込む。そのようなサイトがあれば、宣言は残して分岐だけを畳む。
 - 補足：Svelte5 専用方針（§12-1）のため `$$props` / `$$restProps`（Svelte4）は対象外。
   Svelte5 の rest は上表「コンポーネント側が rest を読む」で扱う。
 
@@ -291,69 +303,19 @@ value-set narrowing で削った後、`<Button variant="primary">` の**呼び�
   配布形態）。コンパイル済み JS を配布するライブラリは shaker の対象外（§1.2 の理由でソースが要る）。
   → ドキュメントで「shake 可能な配布形態」を明示し、対象外は静かに素通しする。
 
-#### 非 `.svelte` コールサイトの穴と module escape
+#### `.svelte` の外にある消費者と module escape
 
-whole-program クロールは **`.svelte` しかパースしない**。よって `.ts`/`.js` 内のコールサイト
-（`mount(Comp, { props })`・`render(Comp, …)`・遅延 `import()` 等）はクロールに**見えない**。
-「`.svelte` テンプレートからも使われ、かつ `.ts` からも props を渡される」混在コンポーネントでは、
-`.ts` 側が見えないまま prop を `Const(default)` に畳んで unsound になり得る（`findNeverPassedProps`
-も同様に over-report し得る）。**コールサイトが 1 つも無いコンポーネント**は既存の zero-call-site
-スキップ（`buildPlan` の `sites.length === 0`）が守るが、混在ケースはそれをすり抜ける。
+コンポーネントは `.svelte` のテンプレート以外からも使われる（`mount(Comp, { props })`、動的 `import()`、entry
+など）。そこで渡される prop はエンジンに見えないため、そうしたコンポーネントは `AnalyzeInput.escaped` に入れ、
+whole-component bail（§4.1 の accessors / customElement / escape と同じ経路）に合流させる。escape した
+コンポーネントは **fold も unused 報告もされない**が、**自身のコールサイト（子への使用）は引き続き数える**。
 
-対策は **機構を 1 つだけ**持つ：`AnalyzeInput.escaped`（`ComponentId` の純データ集合）を、
-既存の whole-component escape bail（§4.1 の accessors/customElement/escape と同じ経路）に**合流**させる。
-出力フィルタ（報告だけ消して fold は残す）ではなく bail に合流させることで、「fold は止まるが報告は残る」
-ような不整合を構造的に排除する。escape 扱いのコンポーネントは **fold も unused 報告もされない**が、
-**そのコンポーネント自身のコールサイト（子への使用）は引き続き数える**（＝子の value set には寄与する）。
+この集合は、実際のビルドが作ったモジュールグラフから `linkGraph`（`src/link.ts`）が求める。規則と、`node_modules`
+や仮想モジュールを含めて漏れがないことの根拠は [`REARCHITECTURE.md`](./REARCHITECTURE.md) §4.3 を参照。
+`preserve` オプションは同じ集合にユーザーが手で足すための逃げ道で、過剰指定は常に安全側に倒れる。
 
-この集合を埋める **フィーダーは 2 つ**（どちらも Shell 側。Engine は純データを受け取るだけ）：
-
-1. **非 `.svelte` モジュールの自動スキャン**：`entries` 配下の `.js`/`.mjs`/`.cjs`/`.ts`/`.mts`/`.cts`/
-   `.jsx`/`.tsx`（`.svelte.[jt]s` を含む、`.d.ts` を除く）を走査し、静的 import・`export … from`・
-   **リテラル**動的 `import('…')` のうち `.svelte` に解決される先を escape に加える。specifier 解決は
-   クロールと同じ注入済み Resolve を再利用（bare は `node_modules` へも解決）。走査対象ファイル自体は
-   `entries` 配下のみ（`node_modules` 内の `.ts` は対象外＝seed スキャンと同スコープ）。
-   **非リテラル動的 import（`import(expr)`）は検出不能** — その穴を塞ぐのが次の `preserve`。
-2. **`preserve` オプション（ユーザー指定）**：スキャンが届かない消費者（`import(expr)`、`entries` 外の
-   モジュール）への健全な逃げ道。`entries` と同じ「ディレクトリ or ファイルのプレフィックス一致」基準
-   （glob 非依存）で、そのコンポーネントの **prop インターフェースをソースのまま保持**する。
-   保持するのは prop であって**バンドル上の存在ではない** — Rollup/Vite の `external`（バンドルから
-   外して外部 import として残す）とは無関係で、ファイルがバンドルから消えるような話は一切しない。
-   **A セマンティクス**：ファイルは解析対象に残り（その中のコールサイトは数え続ける）、当該
-   コンポーネント**自身**の fold / unused 判定だけが止まる。「スキャンから外すフィルタ」ではない。
-   `entries` と違い**過剰指定は安全側**に倒れる（shake 量が減るだけで不健全にはならない）ので、
-   迷ったら列挙してよい。
-
-> **用語の注意**：ここでの preserve は monomorphization の「frozen prop」（§3 の variant がリテラルに
-> 固定した prop ＝最適化を**強めた**結果）とは逆向きの概念である。preserve は最適化を**止める**指定。
-
-両フィーダーは `computeEscapedComponents`（`svelte-shaker/node`）で 1 本化し、build パスと dev パスの
-双方に配線する。dev では非 `.svelte` モジュールの add/change/unlink で escape 集合を再計算し、集合が
-動いたときだけ full-reload する（dev が build より unsound にならないため）。両エンジン（JS / ネイティブ
-Rust）は `escaped` を同一セマンティクスで bail し、byte-identical 出力を保つ。
-
-`computeEscapedComponents` は escape 集合に加え **診断を構造化データで返す**：parse できなかった
-モジュール（`.jsx`/`.tsx` の JSX 本文・特殊 TS 等 → そこから mount される component が escape されない
-soundness ホール）と、どの component にもマッチしなかった `preserve` エントリ（typo で保持され損ねる）。
-Vite シェルはこれを **`config.logger.warn` で対象パス付きの actionable な警告**として surface する
-（build は失敗させない）。将来の eslint シェルは同じ構造化データを自前で報告できる。silent drop は
-CLAUDE.md「Don't swallow exceptions」に反するため、ここは必ず可視化する。
-
-#### ディスク上に無いコンポーネント（仮想モジュール）
-
-`this.resolve` が返す id が **ディスク上のファイルでない**場合（`\0` 始まりの仮想 id、または別プラグインの
-`load` フックがソースを供給するパス形の id）、Shell はそのソースを読めない。Vite の load パイプライン
-（`this.load`）は全 `transform`（shaker 自身と vite-plugin-svelte を含む）まで走らせてしまい、shake 前に
-生の `.svelte` ソースを得る手段にならない。そこで Vite シェルはこうした id を **未解決（`null`）として
-扱う** — 読まない・書き換えない（子として使われる仮想コンポーネントはそのまま残り、クラッシュしない）。
-
-ただし仮想コンポーネントが**何を描画し、どの prop を渡すか**は見えない。任意の実コンポーネントが
-その不可視コールサイトを持ち得るので、見えるコールサイトだけで fold を証明できない。よって
-**クロール（コンポーネント import とその barrel 経路）で仮想 id に当たったら、そのビルドの shake 全体を
-捨てる**（全ファイルを書かれたまま compile させ、対象 id 付きで `config.logger.warn`）。escape スキャン
-（`.ts` の全 specifier を解決する）では `$env/static/public` のような非コンポーネント仮想モジュールは
-普通の依存なので、`.svelte` で終わる仮想 id だけを数える。判定は Shell の Resolve で完結するため、
-JS / ネイティブ両エンジンで同一に効く。
+`svelte-shaker/node` の `computeEscapedComponents` は、ビルドを走らせずにファイル走査で近似する版である。
+見えない消費者が残るため、プラグインは使わない。
 
 ---
 
@@ -437,61 +399,29 @@ interface TransformResult {
 
 ## 6. Vite 統合（Shell の具体設計）
 
-### 6.1 2 パス構成
+### 6.1 予行ビルドと本番ビルド
 
-ホールプログラム解析は「全コールサイトを見てから特殊化」する必要があるが、Vite/Rollup は
-モジュールを遅延・個別に処理する（鶏と卵）。そこで **解析を自前クロールで前倒し**する。
+ホールプログラム解析は「全コールサイトを見てから特殊化」する必要があるが、Vite はモジュールを個別に処理し、
+グラフが判明した後に transform の結果を差し替えるフックはない。そこで**ユーザーのビルドを 2 回走らせる**。
 
 ```
-buildStart:
-  entry（Rollup input / Vite config）から import グラフを自前で辿り、
-  .svelte / .svelte.[jt]s を「コンパイルせず」軽量パースして
-    ・各コンポーネントの prop 宣言 + default
-    ・各 <Comp .../> のコールサイト prop 形状
-    ・コンポーネント識別子の escape
-  を収集 → Engine.analyze() → PropProfile → fixpoint → Map<ComponentId, ComponentPlan>
-
-transform（enforce: 'pre'：vite-plugin-svelte より前）:
-  対象 .svelte ごとに ComponentPlan を引き、Engine.transform() を適用
-  → スリム化した .svelte ソース + sourcemap を返す
-  → そのまま公式 Svelte プラグインがコンパイル（未使用 CSS の刈り取りも委譲できる）
+予行  : 全プラグインを通したモジュールグラフを記録する        src/rehearsal.ts, src/capture.ts
+解析  : グラフ → AnalyzeInput → plan → スリム化したソース     src/link.ts, エンジン
+本番  : transform でソースを差し替え、予行と同じグラフか照合   src/vite.ts
 ```
 
-- 自前クロールでファイルを 2 度パースする（クロール時 + コンパイル時）。クロール用パースは
-  「import / コールサイト prop 形状 / prop 宣言」だけ取れれば良く軽い。AST をキャッシュして
-  transform 時に再利用する。**ここがまさに Rust（高速パース）の効くホットパス**。
-- **順序**：`enforce: 'pre'` で vite-plugin-svelte の transform より前に走らせ、
-  `.svelte → スリム化した .svelte` を返す。我々は「コードを消すプリプロセッサ」に徹し、
-  Svelte の codegen には一切踏み込まない（バージョン非依存・疎結合）。
-- **CSS シェイク**：死んだマークアップを消せば、対応する CSS は Svelte 自身の
-  「未使用セレクタ除去」が後段で刈ってくれる。CSS の大部分は Svelte に委譲できる。
+設計の理由と細部は [`REARCHITECTURE.md`](./REARCHITECTURE.md) §4 を正とする。
 
-### 6.2 dev / HMR ポリシー — dev では原理的にやらない（既定 off）
+- **順序**：shaker は vite-plugin-svelte の直前に置く。コンパイラが受け取るソースそのものを読み書きするためで、
+  間に別の transform があれば `configResolved` で throw する。
+- **CSS シェイク**：死んだマークアップを消せば、対応する CSS は Svelte 自身の「未使用セレクタ除去」が後段で刈る。
 
-**dev で shake しないのは妥協ではなく正しい設計**。これは本最適化の本質に由来する：
+### 6.2 dev / HMR ポリシー — dev では原理的にやらない
 
-- **ホールプログラム前提と HMR の局所性が根本的に相容れない**。本最適化は全コールサイト集約＋
-  グラフ不動点に依存する。dev/HMR は「変更モジュールだけ局所再処理」が信条で、1 コールサイトの
-  編集が子・孫の PropProfile を変え広範囲を無効化する。
-- **value-set narrowing / monomorphization は「その値は存在しない」という負の情報に依存する**。dev はモジュールを遅延ロードするため
-  「まだ読まれていないファイルに新しい variant 使用があるかも」を排除できず、楽観的に消すと後から壊れる。
-  毎回ルートから完全クロールすれば防げるが、それは dev の速さを殺す。
-- **Vite dev がそもそも tree-shaking しない**のと同じ理由（dev は unbundled ESM、shake は本番ビルド限定）。
-  これに倣うのが一貫していて自然。
-
-したがって既定：
-
-- **`vite build`（本番）でのみ shake**。`serve`/dev は**素通し**（未最適化だが常に正しく、HMR が単純）。
-- 唯一の懸念 **dev/prod 乖離** は、shaker が**健全な最適化（観測挙動を変えない）**である保証で守る。
-  乖離が出たらそれは shaker のバグ → **CI で「shake あり/なしの prod ビルドが同じ振る舞い」を回帰テスト**。
-- どうしても dev で prod 相当を見たい人向けに `dev: 'coarse'`（毎回ルートから完全クロール、HMR は遅い）を
-  後続マイルストーンで **opt-in** 提供。**既定 off で確定**。
-
-> **dev インクリメンタル DCE の検討**：dev を避ける本当の壁は「負の情報の不完全性」ではなく
-> **(a) インクリメンタル fixpoint 無効化の健全性**と **(b) HMR のモジュールグラフ乖離**である
-> （コールサイト集合は import グラフ追跡ではなく FS 走査由来なので、完全性は build/dev で同条件）。
-> Salsa 風の自動依存追跡（(a)）と `handleHotUpdate` の module widening（(b)）で opt-in 提供する
-> 移行計画は [`RUST-MIGRATION.md`](./RUST-MIGRATION.md) を参照。
+shake は「その値を渡す箇所はどこにもない」という負の情報に依存する。dev はモジュールを遅延ロードするので、
+まだ読まれていないファイルに新しい使用がないことを示せない。HMR の局所性とも両立しない。よって
+**`vite build` でのみ動く**（`apply: 'build'`）。dev/prod の乖離は、観測挙動を変えないという健全性の保証と
+差分テストで守る。
 
 ### 6.3 ソースマップ / プリプロセッサ順序 / TS
 
@@ -500,8 +430,7 @@ transform（enforce: 'pre'：vite-plugin-svelte より前）:
 - **TS を保持**：`<script lang="ts">` の型注釈は消さず、dead code だけ削る
   （`basic1` の期待出力も `lang="ts"` と `: { hasIcon: boolean }` を保持）。
   → スクリプト解析は **TS 対応パーサ**で行う（OXC/rsvelte は TS ネイティブ、TS 経路が綺麗）。
-- 我々は他のプリプロセッサ（TS トランスパイル等）より **前**＝著者ソースに最も近い段階で動く。
-  prop の型・default を読め、出力も `.svelte`(+TS) のまま保てる。
+- プリプロセッサの**後**、コンパイラの**直前**で動く。プリプロセッサが足したコールサイトも数えるためである。
 
 ### 6.4 エンジン / パーサの自動選択
 
@@ -523,29 +452,24 @@ transform（enforce: 'pre'：vite-plugin-svelte より前）:
 明示 `parser: 'rsvelte'` を指定して `@rsvelte/compiler` を読めなければ**黙ってフォールバックせず
 throw** する（マシン差で shake 結果が変わらないため。§6 の決定性方針。opt-out は `parser: 'svelte'`）。
 
-### 6.5 ネイティブ（napi）エンジン — Session プロトコルと facts-provider crawl
+### 6.5 ネイティブ（napi）エンジン — Session プロトコル
 
 ネイティブエンジン（`engine-scan-native`、`src/native-engine.ts` が駆動）は、AST を一切境界に通さず
 **edits だけ**を返す常駐 Session 方式で動く。JS↔native の往復は「chatty protocol」——大きな AST では
-なく、facts・resolve 済み edges・edits という小さなペイロードだけを渡す。
+なく、ソース・解決済み edges・edits という小さなペイロードだけを渡す。
 
-1. **`session.parse(seed)`** — seed（`collectSvelteFiles` が集めた `.svelte`）を rsvelte で**一括・
-   並列**パースし、各ファイルの AST を Session に保持したまま、Round-1 の facts
-   （import specifier / rendered `<Local>` tag / member `<ns.X>` tag）を返す。
-2. **facts-provider crawl** — `buildAnalyzeInput` の crawl は、ファイルごとに JS で再パースする代わりに
-   この facts を読んで edges を解決する（§6.1 の 2 パス構成の 1 パス目を native facts に載せ替え）。
-   seed 外で発見した `.svelte`（ライブラリ依存）はその場で **`session.parseMore`**（追加パース・
-   retain・重複 skip）して facts を得る。これにより **JS 側の再パース+AST walk（旧構成の最大コスト）を
-   除去**する（`analyze.ts` の `FactsProvider` 抽象。JS 経路は従来どおり JS パースの provider）。
-3. **`session.shake({ edges, entries, escaped, mono, forceBail }, ownSize)`** — 保持済み AST 上で
+1. **`session.parse(files)`** — グラフの全コンポーネントを rsvelte で**一括・並列**パースし、AST を Session に
+   保持したまま、ファイルごとの結果を返す。rsvelte が読めないファイルが 1 つでもあれば throw し、JS エンジンに
+   切り替える（そのコールサイトを欠いたまま解析すると健全でないため）。
+2. **`session.shake({ edges, entries, escaped, mono, forceBail }, ownSize)`** — 保持済み AST 上で
    ホールプログラムの shake + monomorphization を実行し `{ files, variants }` を返す。AST は境界を
    通らず、JS へ戻るのは monomorphization の net-win gate が使う `ownSize`（svelte compile のバイト数）
    コールバックだけ。
-4. **revert cascade** — 内側で rsvelte 再パースにより収束させ、**外側で svelte/compiler の最終検証
+3. **revert cascade** — 内側で rsvelte 再パースにより収束させ、**外側で svelte/compiler の最終検証
    （権威）**を変更ファイルのみに掛けて、残った未パース出力を `forceBail` で差し戻す（`revert-cascade.ts`
    を JS エンジンと共有）。有効なプログラムは外側 1 パスで収束する。
 
-出力は両エンジンとも byte 一致（`tests/native-engine.test.ts` がプラグイン経路 `svelteShakerNativeWithMono`
+出力は両エンジンとも byte 一致（`tests/native-engine.test.ts` がプラグイン経路 `shakeInputNative`
 を、`tests/native-full-shake.test.ts` が Session 直叩きを、それぞれ TS `svelteShakerWithMono` に対して
 mono on/off で固定）。エンジンコア（`shake_program_with_mono_value`）は svelte/compiler 形の Value(JSON)
 AST を消費する 1 実装で、ネイティブは rsvelte の `Root` を同じ Value 形へ直列化（`session.rs` の
@@ -592,6 +516,21 @@ emit：スリム化した Svelte ソース + sourcemap
 トリムされない）で補償し、splice 時はアーム端の空白を剥がす。`<pre>`/`<textarea>`/
 `preserveWhitespace` 配下は何もトリムされないため、素の削除のままがバイト一致で正しい。
 
+**ブロックを残す場合**：常に描画されるアームは `{#if}` を外して展開するが、次の場合は意味が変わるので残す。
+
+- アーム直下に `{@const}` / 宣言タグ / `{#snippet}` がある（スコープが要る）、またはアームに属するローカルな
+  `transition:` / `in:` / `out:` がある（再生の時機がブロックに依存する）→ `{#if true}…{/if}`。
+- アームが中身を間接的に描画する（コンポーネント、`{@render}`、`<slot>`）。その中身は別の場所や別ファイルにあり、
+  ローカル transition を持ち得る → 同じく `{#if true}…{/if}`。どこで描画されるかは追わず、プログラム全体で判定する：
+  ローカル transition がどこにも無く、グラフ上の `.svelte` に解決できないタグも無ければ、従来どおり展開する。
+  アームの中の `<svelte:component>` は、この判定によらず常に残す。
+  既知の限界：コンパイル済み JS のコンポーネントを、子コンポーネントの中の `<svelte:component>` だけが描画する場合、
+  そのローカル transition は見えない。
+- チェーンがコンポーネントの中身として直接置かれ、消すと暗黙の `children` ごと無くなり得る → `{#if false}{/if}`。
+
+**CSS**：クラスの供給元がマークアップだけだと言えるときにのみルールを消す。`use:` / `{@attach}` が生きた要素に
+あれば、クラス集合は非有界とみなす。
+
 **実装手段の選択**：
 
 - **削除主体**なので magic-string による **AST ノード span のサージカル削除**が頑健
@@ -624,97 +563,39 @@ packages/
 - **既存 PoC（phase1/2/3）の扱い**：§9 で評価。core の素朴な土台としては有用だが、
   本流は「直接 AST 部分評価器」に寄せる。
 
-### 8.1 プラグイン API（案）
+### 8.1 プラグイン API
 
-```ts
-shaker({
-  entries, // クロールの起点ディレクトリ（glob 非対応。§8.1.1）
-  preserve, // 見えない消費者を持つコンポーネントの prop を保持（§4.2）
-  dev: false, // dev でも走らせるか（既定 false = build のみ）
-  monomorphize: { maxVariants: 8, minSavings: 0.15 }, // 既定 ON。false で OFF
-  unsafe: { allowRestProps: false }, // bail を緩める脱出口
-  report: false, // 削減レポート（prop/branch/byte）を出力
-});
-```
+オプションの一覧と意味は `src/vite.ts` の `ShakerOptions` と README を正とする。キー集合は閉じており、未知の
+キーや廃止したキーはビルド開始時に throw する。黙って無視すると、設定したはずのものが効かないままビルドが通る
+（`preserve` の綴り間違いなら、守りたかったコンポーネントが shake されて出荷される）。
 
-> この時点（案）の `unsafe` と `report` はその後の実装では姿を変えた：`unsafe` は不採用のまま終わり、
-> `report` は `verbose` に改名されて実装済み（`packages/svelte-shaker/src/vite.ts` の
-> `ShakerOptions.verbose`）。一方この案にはなかった `exclude`（生成物ディレクトリの剪定。後述）が
-> 別途採用され実装済み。現状のキー集合は §11 DONE および `src/vite.ts` を正とする。
+解析範囲を指定するオプションはない。範囲はビルドのグラフが決める。
 
-キー集合はこれで閉じている：未知のキーは build 開始時に throw する。黙って無視すると
-typo は旧キーと同じ壊れ方をする（設定したはずのものが効かないまま build が通り、
-`preserve` の綴り間違いなら守りたかったコンポーネントが over-shake されて出荷される）。
+#### 8.1.1 `svelte-shaker/node` の走査フィルタ（`devOnly` / `exclude`）
 
-#### 8.1.1 なぜ glob（`exclude` / パターン指定）を持たないのか
+`svelte-shaker/node` は、Vite を使わないパイプラインがファイル走査で入力を組み立てるための補助である（プラグインは
+使わない）。走査には、出荷されないファイルを数えないための 2 つの述語を渡せる。
 
-`entries` は「処理対象ファイルのフィルタ」ではなく**クロールの起点**であり、`exclude` のような
-除外パターンはこの設計に接続しない（起点から到達したコンポーネントは、`node_modules` 内の
-ライブラリ component も含めて shake される — 起点集合はそれを狭めない）。glob を入れない理由は 2 つ：
+- `compileDevOnly`：出荷されない**ソース**（テスト、mock、story）を glob で指定する。既定は規約に基づく狭い
+  パターンだけ。
+- `compileExclude`：**生成物**のディレクトリをプレフィックスで指定し、走査しない。
 
-1. **失敗モードが一方向にしか倒れない。** 起点が広すぎても健全性は損なわれない（余分な `.svelte` が
-   コールサイト源として数えられるだけ）が、**覆い漏れ**は不可視のコールサイトを生み、prop の誤った
-   fold ＝無音の破壊になる。パターン言語は「意図せず狭める」操作を簡単にするだけで、安全側には効かない。
-2. **同じディレクトリ列が 2 つの異なる走査を駆動している。** `collectSvelteFiles` による `.svelte`
-   起点収集と、`collectNonSvelteModules` による**非 `.svelte` モジュールのエスケープスキャン**（§4.2）
-   である。`.svelte` 向けに書かれた glob は後者を表現できず、`preserve` で拾うべき消費者を静かに
-   取りこぼす — つまり glob は不健全側に倒れる。
-
-見えない消費者への逃げ道は `preserve` 一本に集約する（§4.2）。こちらも glob ではなく
-「ディレクトリ or ファイルのプレフィックス一致」で、`entries` と同じ基準である。
-
-**ただし `devOnly`（glob）だけは別物として持つ。** 上の 2 つの理由が却下しているのは「アプリの
-**覆いを狭める** glob（`exclude` 的な用途）」であって、`devOnly` はそれとは向きが違う。`devOnly` が
-宣言するのは**そもそも production バンドルに出荷されない dev 専用ファイル** — colocated なテスト・
-Storybook のストーリー — であり、「出荷されない＝消費者として数えてはいけない」というのが
-discount を健全にする契約そのものである。これらは数え続けても shake を**悪化させるだけ**である
-（`Foo.test.svelte` が起点として数えられ、`Button.test.ts` が import した component を丸ごと
-preserve 扱いにする）。理由 2 への答えも構造的で、`devOnly` は `.svelte` 向けだけの glob ではなく
-**両方の走査に同一の述語として渡る** — `collectSvelteFiles` の起点収集からも `collectNonSvelteModules`
-のエスケープスキャンからも同じファイルが外れるので、「`.svelte` 向け glob が escape スキャンを
-取りこぼす」不整合は起きない。既定パターンは `**/*.test.*` / `**/*.spec.*` / `**/__tests__/**` /
-`**/__mocks__/**` / `**/*.stories.*` の**規約ベースの狭いもの**に限り、`devOnly` 指定はこの既定を
-**置換**する（`[...DEFAULT_DEV_ONLY, …]` で拡張、`devOnly: []` で全ファイルを数える）。`devOnly` が
-外すのは seed / escape 源としての登場だけで**ファイルを shake から外すわけではない** — アプリが実際に
-import する `.svelte` は通常のクロールが依然到達し shake もされるため、到達可能なコールサイトを
-取りこぼすことはない（§4.2）。唯一の危険は「`.svelte` グラフの**外からのみ**消費される component」を
-誤ってパターンに含めるケースで、これは `entries` の覆い漏れと同じ失敗モード — だからこそ既定を規約
-ベースの狭いパターンに留める。`preserve` とは別物である：`preserve` は出荷される component の prop を
-そのまま保つ指定、`devOnly` は「そのファイルは production グラフの一部ではない」という宣言。マッチ
-判定は Vite root（standalone node API では走査 dir）相対の posix 正規化パスに対して `picomatch` で行う
-（Shell 側 `src/dev-only.ts`。Engine は環境非依存のまま）。
-
-**`exclude`（ビルド出力ディレクトリの剪定）も別物として持つ。** これは冒頭が却下した「アプリの
-**覆いを狭める** glob」ではなく、**そもそもソースでない生成物ツリー**（SvelteKit adapter-static の
-`build/`、`dist/` など）を両走査の**ディレクトリ走査ごと**枝刈りする指定である。理由 2 への答えは
-`devOnly` と同じく構造的で、`exclude` は `.svelte` 向けだけの glob ではなく**両方の走査に同一の述語
-として渡る**（`collectSvelteFiles` と `collectNonSvelteModules` の双方が同じディレクトリを `continue`
-で飛ばす）ので、escape スキャンを取りこぼす不整合は起きない。`entries` と同じく**プレフィックス一致**
-（glob 非依存）で、Vite の resolved `build.outDir` は**常に無条件で除外**する（今まさに上書きする出力先
-なので、アプリが依存するソースを含み得ない＝自明に安全）。それ以外の生成物 —— とりわけ `build.outDir`
-の外に出る adapter-static の `build/` —— をユーザーが列挙する。動機は性能：`build/` の中の巨大な
-minified JS を escape スキャンが `.svelte` import を探して全パースするのは純粋な無駄で、実アプリでは
-クロール全体を支配し得る（`escape-scan.ts` / `scan.ts` が resolved `build.outDir` と `exclude` から
-コンパイルした述語を共有する）。`devOnly` との違い：`devOnly` は出荷されない**ソース**ファイル
-（テスト・ストーリー）を glob で外す指定、`exclude` は**ソースでない生成物ディレクトリ**まるごとの
-剪定。過剰指定は `entries` と同じく**不健全側**に倒れる（剪定したディレクトリのコールサイトが数えられ
-なくなる）ので、**生成物だけを列挙し、ソースは決して含めない**。だからこそ既定は自明に安全な
-`build.outDir` のみで、それ以外の既定は持たない。マッチ判定は `src/exclude.ts` の `compileExclude`
-（Shell 側。Engine は環境非依存のまま）。
+どちらも**過剰指定は不健全側**に倒れる。該当ファイルのコールサイトが数えられなくなり、必要な prop が畳まれ得る。
+片方の走査だけに効くと取りこぼすので、`.svelte` の収集と escape スキャンには必ず同じ述語を渡す。
 
 **現状の実装サーフェス**（Vite `src/vite.ts`）：
 
 ```ts
 // unused-prop fold / constant fold / value-set narrowing + monomorphization
 // （既定。monomorphization は net-win ゲートで肥大しないので既定 ON）
-shaker({ entries: ['.'] });
+shaker();
 
 // monomorphization を OFF（ビルドを速くする。圧縮率は少し落ちる）
-shaker({ entries: ['.'], monomorphize: false });
+shaker({ monomorphize: false });
 
 // monomorphization を切らずにチューニング
-shaker({ entries: ['.'], monomorphize: { maxVariants: 16 } });
-shaker({ entries: ['.'], monomorphize: { minSavings: 0.15 } }); // >=15% 純減を要求
+shaker({ monomorphize: { maxVariants: 16 } });
+shaker({ monomorphize: { minSavings: 0.15 } }); // >=15% 純減を要求
 
 // エンジン直叩き（Shell 非依存）
 import { svelteShakerWithMono } from 'svelte-shaker';
@@ -731,9 +612,7 @@ const { files, mono } = await svelteShakerWithMono(
 
 `minSavings` は**実装済み**（既定 0＝厳密純減のみ。§3 monomorphization / §13.2 の測定ベース net-win ゲート）。monomorphization のサイズ
 ガードは **all-sites-or-nothing ＋ `Σ_spec < Σ_base * (1-minSavings)` ＋ dedup ＋ `maxVariants` cap**。
-`exclude`（生成物ディレクトリの剪定。§8.1.1 後段）は**実装済み**。`unsafe`（bail を緩める脱出口）は
-不採用のまま終わった。`report` は `verbose`（per-file size breakdown の出力）に改名の上で**実装済み**
-（§11 DONE）。
+
 
 ---
 
@@ -835,8 +714,8 @@ _「コンポーネントを JS の liveness モデルに落として到達可�
 - **Rust エンジン（ネイティブ chatty）** ✅：エンジンコア `engine-rs`（環境非依存、Value(JSON) AST を
   消費、`shake_program_with_mono_value`）を napi フロントエンド `engine-scan-native` が rlib として
   リンクして駆動する（§6.4 / §6.5）。常駐 `ShakeSession`（`parse` / `parseMore` / `shake`）で AST を
-  境界に通さず edits だけ返し、crawl は `analyze.ts` の `FactsProvider` 抽象経由で native facts を読む
-  （`src/native-engine.ts` が `svelteShakerNativeWithMono` を配線、`vite.ts` が `auto`/`rust` で選択）。
+  境界に通さず edits だけ返す
+  （`src/native-engine.ts` の `shakeInputNative` が駆動し、`vite.ts` が `auto`/`rust` で選択）。
   per-file の build_model / fixpoint(plans・usage・owner-env) / dead-span(IR) / reverse / phase1 /
   parse+serialize は rayon で並列化。両エンジン byte 一致（`tests/{native-engine,native-full-shake,
   native-parse-files,ir-parity}.test.ts`）。
@@ -864,7 +743,6 @@ _「コンポーネントを JS の liveness モデルに落として到達可�
   M3 の rsvelte native parser 経路＝`parser:'rsvelte'`（PR12 で既定化・必須 peer）。環境フリー API とブラウザ
   playground は native バイナリを要求できないため `svelte/compiler` のまま）。
 - **M5｜Rust 化②③**：解析・変換を Rust（OXC + `rsvelte_formatter`）へ（§9-2/3）。**未着手**。
-- **M7｜dev coarse モード**：影響部分グラフのみ再解析する HMR（§6.2、opt-in）。**未着手**（dev は常に素通し）。
 - **value-set narrowing 高度化**：TS union literal 型からの値集合 seed・オブジェクトマップキー除去・§13 のフル
   IDE/SCCP/CFA（§12-8：縮約版の範囲確定が未決）。
 
@@ -885,7 +763,7 @@ _「コンポーネントを JS の liveness モデルに落として到達可�
 
 3. **値集合ナローイング（value-set narrowing）→ 既定 ON**。「使わない variant を消す」を複製なしで実現する主力。
    束に `multi`（値集合）抽象を持たせ、到達不能な分岐・オブジェクトマップキー・CSS ルールを除去する。
-4. **dev の既定 → build-only で確定**（§6.2）。dev は素通し。`dev: 'coarse'` は後続で opt-in。
+4. **dev の既定 → build-only で確定**（§6.2）。dev は素通し。
 5. **spread / rest / bind → 部分 bail を既定**（§4.1）。影響を prop 単位に局所化して救う。
    **accessors / customElement / escape のみ完全 bail**。
 

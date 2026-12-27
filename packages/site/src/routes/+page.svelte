@@ -66,45 +66,26 @@
     <p class="caveat">
       Sound by construction: anything unprovable (spreads, <code>bind:</code>,
       dynamic components…) bails and ships unchanged. Build-time only, as a
-      Vite / Rollup plugin — <code>entries</code> is where the crawl starts, and
-      it must cover every call site in the app.
+      Vite plugin: it runs your build once to see how every component is really
+      used, then again to ship the result, and fails if the two differ.
     </p>
     <pre class="install"><span class="c"># vite.config.ts</span>
 import &#123; shaker &#125; from <span class="s">'svelte-shaker/vite'</span>;
-plugins: [shaker(&#123; entries: [<span class="s">'src'</span>] &#125;), svelte()]</pre>
+plugins: [shaker(), svelte()]</pre>
   </section>
 
   <section id="options" class="options">
     <h2>Options</h2>
     <p class="opt-sub">
-      Every key is optional. Only <code>entries</code> matters for most apps — it
-      must cover every call site. The rest tune speed and edge cases.
+      Every key is optional, and most apps need none. They tune speed and edge
+      cases.
     </p>
     <div class="opt-scroll">
       <dl class="opts">
-        <dt><code>entries</code></dt>
-        <dd>
-          <span class="def">Vite root</span> Dirs the component crawl starts from;
-          must reach every call site. Not an include filter.
-        </dd>
         <dt><code>preserve</code></dt>
         <dd>
-          <span class="def">[]</span> Components whose prop interface must stay as
-          written — a consumer the shake can't see passes props. Over-listing errs
-          safe.
-        </dd>
-        <dt><code>devOnly</code></dt>
-        <dd>
-          <span class="def">test/mock/story globs</span> Files that never ship;
-          their call sites stop counting. Replaces the default — spread
-          <code>DEFAULT_DEV_ONLY</code> to extend.
-        </dd>
-        <dt><code>exclude</code></dt>
-        <dd>
-          <span class="def">[]</span> Build-output dirs the scans must not walk —
-          <code>build.outDir</code> is always excluded; add generated output the
-          plugin can't infer (e.g. an adapter's <code>build/</code>). Generated
-          output only, never source — call sites inside stop counting.
+          <span class="def">[]</span> Components whose prop interface stays as written,
+          to find out whether a problem comes from the shaker. Over-listing is safe.
         </dd>
         <dt><code>monomorphize</code></dt>
         <dd>
@@ -121,11 +102,6 @@ plugins: [shaker(&#123; entries: [<span class="s">'src'</span>] &#125;), svelte(
         <dd>
           <span class="def">'svelte'</span> The JS engine's parser; soundness-neutral.
           <code>'rsvelte'</code> opts in, and forces the JS engine.
-        </dd>
-        <dt><code>dev</code></dt>
-        <dd>
-          <span class="def">false</span> Dev is a pass-through; opt into
-          <code>'incremental'</code> or <code>'coarse'</code> dev shaking.
         </dd>
         <dt><code>verbose</code></dt>
         <dd>

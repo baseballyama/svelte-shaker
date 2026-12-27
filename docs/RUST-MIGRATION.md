@@ -3,6 +3,9 @@
 > 本書は [`ARCHITECTURE.md`](./ARCHITECTURE.md) §5（Shell/Engine/IR 層構造）と §9（Rust 移行戦略）を
 > 「dev インクリメンタル DCE を最終ゴールに据える」前提で具体化したもの。`ARCHITECTURE.md` が
 > *何を / なぜ* なら、本書は *どう移行するか* を扱う。
+>
+> **その後の変更**：dev での shake（§1.2、M2 / M3、`DevShaker`）は廃止した。グラフの取得もファイルのクロールから
+> 予行ビルドに変わった。現在の設計は [`REARCHITECTURE.md`](./REARCHITECTURE.md) を参照。以下は当時の記録として残す。
 
 ## 1. 動機
 

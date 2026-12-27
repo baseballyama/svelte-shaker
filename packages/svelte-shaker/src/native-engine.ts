@@ -1,21 +1,13 @@
 import { createRequire } from 'node:module';
-import {
-  buildAnalyzeInput,
-  type CrawlFacts,
-  type FactsProvider,
-  type ReadFile,
-  type Resolve,
-} from './crawl.js';
 import { type MonomorphizeOptions } from './mono.js';
 import { revertCascade } from './revert-cascade.js';
-import type { ComponentId } from './ir.js';
+import type { AnalyzeInput, ComponentId } from './ir.js';
 
 // NODE-ONLY: loads the native Rust (napi) engine and drives it from the Vite plugin.
 // Imported only by `vite.ts` (a Node entry), never by the environment-free engine, so
 // the browser playground build stays clean. Unlike the JS engine, this parses with
 // rsvelte IN PROCESS and keeps the ASTs Rust-side (a `ShakeSession`), so no
-// whole-program AST ever crosses the JS boundary — the crawl reads per-file FACTS from
-// the session instead of re-parsing in JS (docs/RUST-MIGRATION.md M3).
+// whole-program AST ever crosses the JS boundary.
 
 const require = createRequire(import.meta.url);
 
@@ -54,7 +46,7 @@ interface NativeEngine {
  * `svelte-shaker-engine-scan-native` package's minor version IS this number, and the
  * wrapper's `optionalDependencies` range targets it — otherwise the wrapper ships
  * depending on a published binary its own loader rejects. */
-export const EXPECTED_ENGINE_API_VERSION = 4;
+export const EXPECTED_ENGINE_API_VERSION = 5;
 
 /** Whether a loaded module is a native addon this engine can drive: the right
  * compatibility generation AND the `ShakeSession` shape (`parse` + `parseMore` +
@@ -101,21 +93,6 @@ export function tryLoadNativeEngine(): NativeEngine | null {
   return null;
 }
 
-/**
- * One native facts record → the crawl's {@link CrawlFacts}. An unparseable file is
- * treated as contributing nothing (its retained AST is Null, so the shake skips it —
- * sound under-shake), matching the session's own parse-error handling; a file with no
- * instance script simply has empty imports, so it resolves no edges either way.
- */
-function toCrawlFacts(f: NativeFacts): CrawlFacts | null {
-  if (f.parseError) return null;
-  return {
-    imports: f.imports.map((i) => ({ value: i.source, local: i.local, imported: i.imported })),
-    renderedTags: new Set(f.renderedTags),
-    memberTags: new Set(f.memberTags),
-  };
-}
-
 /** The output of a native monomorphization shake: the wired owner files + the variant
  * residuals keyed by their request specifier (what the Shell's `load` hook serves). */
 export interface NativeMonoResult {
@@ -124,76 +101,34 @@ export interface NativeMonoResult {
 }
 
 /**
- * Whole-program shake via the native Rust engine — the counterpart of
- * {@link svelteShakerWithMono}, handling
- * monomorphization too (mono off → an empty variant set).
+ * Whole-program shake via the native Rust engine, monomorphization included (mono off ->
+ * an empty variant set).  The session parses every component with rsvelte and keeps the
+ * ASTs, so only sources and the linked graph cross the boundary.  A final
+ * svelte/compiler revert cascade (the AUTHORITY) force-bails any unparseable output.
  *
- * The seed components are parsed ONCE by the session (a batched, parallel rsvelte
- * parse); the crawl then resolves edges reading those facts instead of re-parsing in
- * JS, parsing any file discovered outside the seed on demand (`parseMore`). The
- * session retains every AST, so the shake needs no AST at the boundary — only the
- * resolved graph crosses, and the monomorphization size proxy is computed in-process
- * by rsvelte (`session::own_size`), so nothing calls back into a JS compiler. A final
- * svelte/compiler revert cascade (the AUTHORITY) force-bails any residual unparseable
- * output; the session's own inner rsvelte cascade means valid programs settle in one
- * outer pass.
+ * A component rsvelte cannot parse is an error: the session would analyze the program
+ * without that file's call sites, and folding against an incomplete set of call sites is
+ * unsound.  The caller falls back to the JS engine, which reads it with svelte/compiler.
  */
-export async function svelteShakerNativeWithMono(
+export function shakeInputNative(
   engine: NativeEngine,
-  entries: ComponentId | ComponentId[],
-  resolve: Resolve,
-  readFile: ReadFile,
+  input: AnalyzeInput,
   mono: MonomorphizeOptions,
-  escaped: ComponentId[] = [],
-): Promise<NativeMonoResult> {
-  const seedIds = Array.isArray(entries) ? entries : [entries];
-  // Batch-read + batch-parse the seed. Cache the source so the crawl's `readFile`
-  // does not read the seed a second time.
-  const codeCache = new Map<ComponentId, string>();
-  const seedFiles = await Promise.all(
-    seedIds.map(async (id) => {
-      const code = await readFile(id);
-      codeCache.set(id, code);
-      return { id, code };
-    }),
-  );
+): NativeMonoResult {
   const session = new engine.ShakeSession();
-  const seedFacts = JSON.parse(session.parse(JSON.stringify({ files: seedFiles }))) as {
+  const { files } = JSON.parse(session.parse(JSON.stringify({ files: input.files }))) as {
     files: NativeFacts[];
   };
-  const factsById = new Map<ComponentId, CrawlFacts | null>();
-  for (const f of seedFacts.files) factsById.set(f.id, toCrawlFacts(f));
+  const unparsed = files.filter((f) => f.parseError).map((f) => f.id);
+  if (unparsed.length > 0) throw new Error(`rsvelte could not parse ${unparsed.join(', ')}`);
+  return shakeSession(session, input, mono);
+}
 
-  const cachedRead: ReadFile = async (id) => {
-    const hit = codeCache.get(id);
-    if (hit !== undefined) return hit;
-    const code = await readFile(id);
-    codeCache.set(id, code);
-    return code;
-  };
-
-  // Facts source for the crawl: a seed hit, or parse the newly discovered file into the
-  // session now (retaining its AST for the shake) and cache its facts.
-  const provider: FactsProvider = (id, code) => {
-    if (factsById.has(id)) return factsById.get(id)!;
-    const res = JSON.parse(session.parseMore(JSON.stringify({ files: [{ id, code }] }))) as {
-      files: NativeFacts[];
-    };
-    const facts = res.files.length > 0 ? toCrawlFacts(res.files[0]!) : null;
-    factsById.set(id, facts);
-    return facts;
-  };
-
-  const input = await buildAnalyzeInput(
-    entries,
-    resolve,
-    cachedRead,
-    undefined,
-    undefined,
-    escaped,
-    provider,
-  );
-
+function shakeSession(
+  session: ShakeSession,
+  input: AnalyzeInput,
+  mono: MonomorphizeOptions,
+): NativeMonoResult {
   const config = {
     edges: input.edges,
     entries: input.entries,

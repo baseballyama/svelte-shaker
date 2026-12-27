@@ -122,6 +122,10 @@ pub(crate) fn compute_possible_classes(model: &Model, env: &Env, set_env: &SetEn
         if contained_in_dead(node, &dead_starts) {
             return;
         }
+        // An action or attachment is handed the element and may add any class.
+        if matches!(type_of(node), Some("UseDirective" | "AttachTag")) {
+            unbounded = true;
+        }
         if !is_element_like(type_of(node)) {
             return;
         }

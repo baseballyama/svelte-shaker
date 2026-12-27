@@ -68,21 +68,14 @@ function specName(node: AnyNode | undefined): string | undefined {
  * rendered `<Local>` tag names, and `<ns.X>` member tag names. `null` when the file
  * has no instance script (nothing to attribute), matching the crawl's skip.
  */
-export interface CrawlFacts {
+interface CrawlFacts {
   imports: ImportInfo[];
   renderedTags: Set<string>;
   memberTags: Set<string>;
 }
 
-/**
- * Source of {@link CrawlFacts} for one `(id, code)`. The default is a JS parse +
- * extraction ({@link jsCrawlFacts}); the native engine passes a provider backed by
- * `ShakeSession` facts, so the crawl resolves the SAME edges without the JS parse.
- */
-export type FactsProvider = (id: ComponentId, code: string) => CrawlFacts | null;
-
-/** The default facts provider: parse (svelte/compiler or rsvelte) and extract. */
-export function jsCrawlFacts(
+/** Parse (svelte/compiler or rsvelte) and extract. */
+function crawlFacts(
   id: ComponentId,
   code: string,
   parseCache?: ParseCache,
@@ -171,12 +164,7 @@ export async function buildAnalyzeInput(
   parseCache?: ParseCache,
   parse?: Parse,
   escaped: ComponentId[] = [],
-  // The facts source. Defaults to a JS parse + extract; the native engine injects a
-  // `ShakeSession`-backed provider (docs M3). Internal — the public crawl is unchanged.
-  factsProvider?: FactsProvider,
 ): Promise<AnalyzeInput> {
-  const getFacts: FactsProvider =
-    factsProvider ?? ((id, code) => jsCrawlFacts(id, code, parseCache, parse));
   const entryList = Array.isArray(entries) ? [...entries] : [entries];
   const files: InputFile[] = [];
   const edges: ResolvedEdge[] = [];
@@ -191,7 +179,7 @@ export async function buildAnalyzeInput(
     const code = await readFile(id);
     files.push({ id, code });
 
-    const facts = getFacts(id, code);
+    const facts = crawlFacts(id, code, parseCache, parse);
     if (!facts) continue;
 
     // The bare component tags this file renders (`<Local …>`). Resolving a barrel

@@ -5,7 +5,7 @@
 //! `rsvelte Root → IR` converter: the native path serializes rsvelte's `Root` to that
 //! same `Value` form (`engine-scan-native/src/session.rs` `root_to_ast_value`) and
 //! then calls `from_value`. It replaces the per-fixpoint-round re-walking of the
-//! `Value` template in the dead-branch scan (`compute_dead_spans_ir`) and
+//! `Value` template in the dead-branch scan (`compute_fold_spans_ir`) and
 //! `build_model`'s binder / escape reads with a fast typed walk; the rest of the
 //! engine (shake_body, css, eval) still reads the `Value`.
 //!
@@ -704,11 +704,11 @@ mod tests {
         assert_eq!(via_ir, via_value);
     }
 
-    /// `compute_dead_spans_ir` (IR walk + Value `decide_chain` via the raw bridge) must
+    /// `compute_fold_spans_ir` (IR walk + Value `decide_chain` via the raw bridge) must
     /// find the same dead spans as the Value `compute_dead_spans`, including the nested
     /// `{#if}` inside a kept arm and the recursion control at elseif/removed nodes.
     #[test]
-    fn compute_dead_spans_ir_matches_value() {
+    fn compute_fold_spans_ir_matches_value() {
         use crate::eval::Literal;
         use hashbrown::HashMap;
         let id = |n: &str| json!({ "type": "Identifier", "name": n });
@@ -734,7 +734,7 @@ mod tests {
         let env: HashMap<String, Literal> = [("v".to_string(), Literal::Str("a".to_string()))].into();
         let set_env = HashMap::new();
         let via_value = crate::dead_code::compute_dead_spans(&ast["fragment"], &env, &set_env);
-        let via_ir = crate::dead_code::compute_dead_spans_ir(&from_value(&ast).fragment, &env, &set_env);
+        let via_ir = crate::dead_code::compute_fold_spans_ir(&from_value(&ast).fragment, &env, &set_env).dead;
         assert_eq!(via_ir, via_value);
         assert!(!via_value.is_empty(), "the fixture should have dead spans");
     }

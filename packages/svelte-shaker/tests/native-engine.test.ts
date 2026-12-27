@@ -3,7 +3,8 @@ import { fileURLToPath } from 'node:url';
 import { join, resolve as resolvePath } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { svelteShakerWithMono, type ComponentId, type MonomorphizeOptions } from '../src/index';
-import { svelteShakerNativeWithMono, tryLoadNativeEngine } from '../src/native-engine';
+import { buildAnalyzeInput } from '../src/crawl';
+import { shakeInputNative, tryLoadNativeEngine } from '../src/native-engine';
 import { tryLoadRsvelteOwnSize } from '../src/rsvelte-parse';
 import { fsReadFile, fsResolve } from '../src/scan';
 
@@ -12,11 +13,9 @@ import { fsReadFile, fsResolve } from '../src/scan';
 // pinned rsvelte crate. Byte-parity here is exactly what pins those two in sync.
 const ownSize = tryLoadRsvelteOwnSize() ?? ((): number | null => null);
 
-// The PRODUCTION native path — `svelteShakerNativeWithMono` (what vite.ts calls) — must
-// produce byte-for-byte the SAME files + variants as the audited TS `svelteShakerWithMono`.
-// This drives the whole route: the facts-provider crawl (seed parsed by the session,
-// children discovered via `parseMore`), the in-process shake, and the outer
-// svelte/compiler revert cascade. It is the M3 plugin-level gate.
+// The PRODUCTION native path — `shakeInputNative` (what vite.ts calls) — must produce
+// byte-for-byte the SAME files + variants as the audited TS `svelteShakerWithMono`: the
+// in-process parse and shake, and the outer svelte/compiler revert cascade.
 const engine = tryLoadNativeEngine();
 
 const MONO_ON: MonomorphizeOptions = { enabled: true, maxVariants: 8, minSavings: 0 };
@@ -47,7 +46,11 @@ async function tsShake(entry: ComponentId, mono: MonomorphizeOptions): Promise<S
 }
 
 async function nativeShake(entry: ComponentId, mono: MonomorphizeOptions): Promise<Shaken> {
-  const result = await svelteShakerNativeWithMono(engine!, entry, fsResolve, fsReadFile, mono);
+  const result = shakeInputNative(
+    engine!,
+    await buildAnalyzeInput(entry, fsResolve, fsReadFile),
+    mono,
+  );
   return { files: result.files, variants: Object.fromEntries(result.variants) };
 }
 
@@ -62,19 +65,33 @@ const exampleE2eEntries = [
 ].filter((p) => existsSync(p));
 const entries = [...fixtureEntries, ...exampleE2eEntries];
 
-describe.skipIf(!engine)(
-  'svelteShakerNativeWithMono matches svelteShakerWithMono (plugin route)',
-  () => {
-    for (const entry of entries) {
-      const label = entry.split('/fixtures/')[1] ?? entry.split('/packages/')[1] ?? entry;
-      it(`${label}: files + variants match (mono on & off)`, async () => {
-        for (const mono of [MONO_ON, MONO_OFF]) {
-          const ts = await tsShake(entry, mono);
-          const native = await nativeShake(entry, mono);
-          expect(native.files, `${label} files (mono=${mono.enabled})`).toEqual(ts.files);
-          expect(native.variants, `${label} variants (mono=${mono.enabled})`).toEqual(ts.variants);
-        }
-      });
-    }
-  },
-);
+describe.skipIf(!engine)('shakeInputNative matches svelteShakerWithMono (plugin route)', () => {
+  for (const entry of entries) {
+    const label = entry.split('/fixtures/')[1] ?? entry.split('/packages/')[1] ?? entry;
+    it(`${label}: files + variants match (mono on & off)`, async () => {
+      for (const mono of [MONO_ON, MONO_OFF]) {
+        const ts = await tsShake(entry, mono);
+        const native = await nativeShake(entry, mono);
+        expect(native.files, `${label} files (mono=${mono.enabled})`).toEqual(ts.files);
+        expect(native.variants, `${label} variants (mono=${mono.enabled})`).toEqual(ts.variants);
+      }
+    });
+  }
+});
+
+describe.skipIf(!engine)('shakeInputNative refuses an incomplete program', () => {
+  it('throws, naming the file, when rsvelte cannot parse a component', () => {
+    const input = {
+      files: [
+        { id: '/App.svelte', code: `<script>import W from './W.svelte';</script>{#if}<W on/>` },
+        { id: '/W.svelte', code: `<script>let { on } = $props();</script>{#if on}ON{/if}` },
+      ],
+      edges: [],
+      entries: ['/App.svelte', '/W.svelte'],
+      escaped: [],
+    };
+    expect(() => shakeInputNative(engine!, input, MONO_OFF)).toThrow(
+      /could not parse \/App\.svelte/,
+    );
+  });
+});

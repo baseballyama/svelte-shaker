@@ -27,7 +27,7 @@ import { evaluate, setVar } from './eval.js';
 /**
  * The set of class names any element this component renders could carry.
  * `unbounded` means at least one element has a class source we cannot enumerate
- * (a non-foldable `class={x}`, or a spread that could carry `class`), so the
+ * (a non-foldable `class={x}`, a spread that could carry `class`, an action), so the
  * "possible class set" is really "all class names" and NO rule may be removed.
  */
 export interface PossibleClasses {
@@ -44,8 +44,9 @@ const MAX_CLASS_COMBOS = 64;
  *  - `class:foo` directive -> `foo` is always possible (regardless of its cond),
  *  - `class="x-{expr}"` / `class={expr}` where every interpolated `expr` is
  *    foldable (constFold) or narrowable (narrow set) -> enumerate the tokens,
- *  - ANY unbounded source (`class={nonFoldable}`, or a `{...spread}` that could
- *    carry `class`) -> the whole set is unbounded.
+ *  - ANY unbounded source (`class={nonFoldable}`, a `{...spread}` that could carry
+ *    `class`, or a `use:` / `{@attach}` that is handed the element) -> the whole set is
+ *    unbounded.
  *
  * `dead` (PR8) holds the source spans the transform actually deletes — folded
  * `{#if}` arms and reverse/unread removal regions.  A class-bearing node fully
@@ -72,6 +73,7 @@ export function computePossibleClasses(
       // Fully inside a deleted region -> never renders.  Skip the whole subtree:
       // every descendant is dead too, so none can carry a class.
       if (containedInDead(node, deadStarts)) return;
+      if (node.type === 'UseDirective' || node.type === 'AttachTag') unbounded = true;
       if (!isElementLike(node.type)) {
         next();
         return;

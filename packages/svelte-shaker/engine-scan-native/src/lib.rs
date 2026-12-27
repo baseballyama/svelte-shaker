@@ -41,7 +41,7 @@ use utf16::{convert_positions_to_utf16, Utf8ToUtf16};
 /// `engineApiVersion` on the JS side (napi camel-cases it).
 #[napi]
 pub fn engine_api_version() -> u32 {
-    4
+    5
 }
 
 /// Group the resolved edges into a per-file import map (tag name -> child id),

@@ -60,7 +60,7 @@ describe('vite-plugin-svelte-shaker (end-to-end build)', () => {
   });
 
   it('shaker: the dead branch is removed at source, so no conditional is compiled', async () => {
-    const code = await bundle([shaker({ entries: ['.'] })]);
+    const code = await bundle([shaker()]);
     expect(code).not.toMatch(IF_MACHINERY);
     expect(code).toContain('This is Sub Component'); // live markup survives
   });
@@ -68,8 +68,8 @@ describe('vite-plugin-svelte-shaker (end-to-end build)', () => {
   it.skipIf(!nativeAvailable)(
     'engine: the native Rust engine shakes identically to the JS engine',
     async () => {
-      const js = await bundle([shaker({ entries: ['.'], monomorphize: false, engine: 'js' })]);
-      const rust = await bundle([shaker({ entries: ['.'], monomorphize: false, engine: 'rust' })]);
+      const js = await bundle([shaker({ monomorphize: false, engine: 'js' })]);
+      const rust = await bundle([shaker({ monomorphize: false, engine: 'rust' })]);
       // The Rust engine removed the dead branch just like the JS engine …
       expect(rust).not.toMatch(IF_MACHINERY);
       expect(rust).toContain('This is Sub Component');
@@ -84,32 +84,29 @@ describe('vite-plugin-svelte-shaker (end-to-end build)', () => {
     // returns `{ mappings: '' }` for shaken files, which is the sanctioned "no map
     // available" signal, so the warning must not fire when sourcemaps are on.
     const warnings: string[] = [];
-    await bundle([shaker({ entries: ['.'] })], {
+    await bundle([shaker()], {
       sourcemap: true,
       onwarn: (warning) => warnings.push(warning.code ?? warning.message),
     });
     expect(warnings).not.toContain('SOURCEMAP_BROKEN');
   });
 
-  it('the removed `include` option throws instead of being silently ignored', () => {
-    // `include` is gone from `ShakerOptions`, so a stale config only reaches us at
-    // runtime (a JS config, or a copy-pasted snippet). Ignoring it would fall back
-    // to the Vite root — sound, but the user's roots would silently not apply.
-    // Typing the stale key back on is what lets this compile at all, so the test
-    // exercises the runtime guard rather than a type error.
-    const staleConfig: ShakerOptions & { include: string[] } = { include: ['.'] };
-    expect(() => shaker(staleConfig)).toThrow(/"include" option was renamed to "entries"/);
-  });
-
-  it('the removed `external` option throws, and says it is not Rollup `external`', () => {
-    // Same runtime-only guard as `include`: the key is gone from `ShakerOptions`, so
-    // a stale config reaches us at runtime. Ignoring it is the WORSE failure of the
-    // two — the components the user meant to protect get folded and the build ships
-    // an over-shaken component. The message must also break the Rollup reading of
-    // the old name, which is why the rename happened.
-    const staleConfig: ShakerOptions & { external: string[] } = { external: ['./Widget.svelte'] };
-    expect(() => shaker(staleConfig)).toThrow(/"external" option was renamed to "preserve"/);
-    expect(() => shaker(staleConfig)).toThrow(/nothing to do with Rollup/);
+  it('a removed option throws, and says what to do instead', () => {
+    // The keys are gone from `ShakerOptions`, so a stale config only reaches us at
+    // runtime.  Ignoring one would leave the user believing it applies.
+    const stale = {
+      include: /every module of the build/,
+      entries: /every module of the build/,
+      devOnly: /no longer considered/,
+      exclude: /no longer scans/,
+      external: /use "preserve"/,
+      dev: /only runs in `vite build`/,
+    };
+    for (const [key, message] of Object.entries(stale)) {
+      const config = { [key]: [] } as ShakerOptions;
+      expect(() => shaker(config), key).toThrow(`the "${key}" option was removed`);
+      expect(() => shaker(config), key).toThrow(message);
+    }
   });
 
   it('an unknown option throws, naming the key and the options that do exist', () => {
@@ -121,22 +118,13 @@ describe('vite-plugin-svelte-shaker (end-to-end build)', () => {
     expect(() => shaker(typoConfig)).toThrow(/preserve/);
   });
 
-  it('a renamed key gets its migration message, not the generic unknown-option one', () => {
-    // Both checks run over the same key set, so the ordering between them is what
-    // decides whether a user migrating from `include` gets told the new name.
-    const staleConfig: ShakerOptions & { include: string[] } = { include: ['.'] };
-    expect(() => shaker(staleConfig)).not.toThrow(/unknown option/);
-  });
-
   it('valid options — and no options at all — are accepted', () => {
     expect(() => shaker()).not.toThrow();
     expect(() =>
       shaker({
-        entries: ['.'],
         preserve: ['./Widget.svelte'],
         monomorphize: false,
         engine: 'js',
-        dev: false,
         parser: 'svelte',
         verbose: true,
       }),
@@ -149,7 +137,7 @@ describe('vite-plugin-svelte-shaker (end-to-end build)', () => {
       // The Rust engine implements monomorphization too, so engine: "rust" with the
       // default options shakes the dead branch (and would specialize where it wins)
       // rather than throw.
-      const code = await bundle([shaker({ entries: ['.'], engine: 'rust' })]);
+      const code = await bundle([shaker({ engine: 'rust' })]);
       expect(code).not.toMatch(IF_MACHINERY);
       expect(code).toContain('This is Sub Component');
     },

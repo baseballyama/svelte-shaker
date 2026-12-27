@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -8,8 +8,8 @@ import { shaker } from '../src/vite';
 import { tryLoadNativeEngine } from '../src/native-engine';
 
 // Issue #203: a component whose resolved id is not a file on disk — a `\0`-prefixed
-// virtual id, or a path-shaped id another plugin's `load` hook supplies — has a
-// source the shaker cannot read, so whatever it renders is an invisible call site.
+// virtual id, or a path-shaped id another plugin's `load` hook supplies — is part of the
+// program like any other: its call sites count, and it costs nobody else the shake.
 const BASE = join(dirname(fileURLToPath(import.meta.url)), '.shaker-tmp-virtual');
 const nativeAvailable = tryLoadNativeEngine() !== null;
 const IF_MACHINERY = /\bif_block\b|\$\.if\(/;
@@ -31,15 +31,27 @@ function writeApp(dir: string, content: Record<string, string>): void {
 
 afterAll(() => rmSync(BASE, { recursive: true, force: true }));
 
-/** The hook context `buildStart` needs: a `this.resolve` that maps `virtual:child` to `id`. */
-function hookContext(id: string) {
-  return {
-    resolve: async (source: string) =>
-      source === 'virtual:child' ? { id, external: false } : null,
-  };
-}
+const MAIN = `import { mount } from 'svelte';
+import App from './App.svelte';
+mount(App, { target: document.body });
+`;
 
-type Hook = (this: unknown, ...args: unknown[]) => unknown;
+async function bundle(root: string, pre: unknown[]): Promise<string> {
+  const result = (await build({
+    root,
+    logLevel: 'silent',
+    configFile: false,
+    build: {
+      write: false,
+      minify: false,
+      reportCompressedSize: false,
+      target: 'esnext',
+      rollupOptions: { input: join(root, 'main.ts') },
+    },
+    plugins: [...pre, svelte({ compilerOptions: { runes: true } })] as any,
+  })) as Rollup.RollupOutput;
+  return result.output.map((c) => ('code' in c ? c.code : '')).join('\n');
+}
 
 describe('vite-plugin-svelte-shaker — virtual component ids (#203)', () => {
   const engines = [
@@ -54,36 +66,34 @@ describe('vite-plugin-svelte-shaker — virtual component ids (#203)', () => {
   for (const { engine, skip } of engines) {
     for (const [kind, makeId] of Object.entries(ids)) {
       it.skipIf(skip)(
-        `${engine} engine: a ${kind} virtual child does not crash, and the shake bails with a warning`,
+        `${engine} engine: a ${kind} virtual child does not cost the shake`,
         async () => {
-          const root = join(BASE, `hook-${engine}-${kind}`);
-          const app = '<script>import Child from "virtual:child";</script><Child/>';
-          writeApp(root, { 'App.svelte': app });
-          const warnings: string[] = [];
-          const logger = { info: () => {}, warn: (msg: string) => warnings.push(msg) };
-          const plugin = shaker({ entries: ['.'], monomorphize: false, engine });
-          (plugin.configResolved as Hook)({ root, build: { outDir: 'dist' }, logger });
+          const root = join(BASE, `child-${engine}-${kind}`);
           const id = makeId(root);
-
-          await (plugin.buildStart as Hook).call(hookContext(id));
-
-          expect(warnings).toHaveLength(1);
-          expect(warnings[0]).toContain(
-            kind === 'null-prefixed' ? '\\0virtual-child.svelte' : '__virtual__',
-          );
-          const appId = join(root, 'App.svelte');
-          expect((plugin.transform as Hook).call({}, readFileSync(appId, 'utf-8'), appId)).toBe(
-            null,
-          );
+          writeApp(root, {
+            'main.ts': MAIN,
+            'App.svelte': `<script>\n  import Child from 'virtual:child';\n  import Sub from './Sub.svelte';\n</script>\n<Child/><Sub hasIcon={false}/>`,
+            'Sub.svelte': `${SUB}\n`,
+          });
+          const code = await bundle(root, [
+            shaker({ monomorphize: false, engine }),
+            {
+              name: 'virtual-child',
+              resolveId: (source: string) => (source === 'virtual:child' ? id : null),
+              load: (loaded: string) => (loaded === id ? '<p>CHILD</p>' : null),
+            },
+          ]);
+          expect(code).toContain('CHILD');
+          expect(code).toContain('base');
+          expect(code).not.toContain('ICON BRANCH');
         },
       );
     }
   }
 
   // A virtual PARENT: `Wrapper.svelte` exists only in a plugin's `load` hook and
-  // renders the real `Sub` with `hasIcon={true}`.  The only call site the crawl can
-  // read passes `hasIcon={false}`, so folding on it would delete the branch the
-  // virtual parent needs.  The shake must not ship that.
+  // renders the real `Sub` with `hasIcon={true}`.  The only call site on disk passes
+  // `hasIcon={false}`; folding on it would delete the branch the virtual parent needs.
   describe('a virtual parent that renders a real component', () => {
     const dir = join(BASE, 'parent');
     const wrapperId = join(dir, '__virtual__', 'Wrapper.svelte');
@@ -101,11 +111,7 @@ describe('vite-plugin-svelte-shaker — virtual component ids (#203)', () => {
 
     beforeAll(() =>
       writeApp(dir, {
-        'main.ts': [
-          "import { mount } from 'svelte';",
-          "import App from './App.svelte';",
-          'mount(App, { target: document.body });',
-        ].join('\n'),
+        'main.ts': MAIN,
         'App.svelte': [
           '<script>',
           "  import Sub from './Sub.svelte';",
@@ -119,28 +125,11 @@ describe('vite-plugin-svelte-shaker — virtual component ids (#203)', () => {
       }),
     );
 
-    async function bundle(pre: unknown[]): Promise<string> {
-      const result = (await build({
-        root: dir,
-        logLevel: 'silent',
-        configFile: false,
-        build: {
-          write: false,
-          minify: false,
-          reportCompressedSize: false,
-          target: 'esnext',
-          rollupOptions: { input: join(dir, 'main.ts') },
-        },
-        plugins: [...pre, virtualParent(), svelte({ compilerOptions: { runes: true } })] as any,
-      })) as Rollup.RollupOutput;
-      return result.output.map((c) => ('code' in c ? c.code : '')).join('\n');
-    }
-
     for (const { engine, skip } of engines) {
       it.skipIf(skip)(
         `${engine} engine: keeps the branch only the virtual parent reaches`,
         async () => {
-          const code = await bundle([shaker({ entries: ['.'], engine })]);
+          const code = await bundle(dir, [shaker({ engine }), virtualParent()]);
           expect(code).toContain('ICON BRANCH');
           expect(code).toMatch(IF_MACHINERY);
         },
@@ -168,24 +157,7 @@ describe('vite-plugin-svelte-shaker — virtual component ids (#203)', () => {
       resolveId: (source) => (source === 'virtual:env' ? '\0virtual:env' : null),
       load: (id) => (id === '\0virtual:env' ? 'export const flag = true;' : null),
     };
-    const result = (await build({
-      root: dir,
-      logLevel: 'silent',
-      configFile: false,
-      build: {
-        write: false,
-        minify: false,
-        reportCompressedSize: false,
-        target: 'esnext',
-        rollupOptions: { input: join(dir, 'main.ts') },
-      },
-      plugins: [
-        shaker({ entries: ['.'] }),
-        virtualEnv,
-        svelte({ compilerOptions: { runes: true } }),
-      ] as any,
-    })) as Rollup.RollupOutput;
-    const code = result.output.map((c) => ('code' in c ? c.code : '')).join('\n');
+    const code = await bundle(dir, [shaker(), virtualEnv]);
     expect(code).not.toContain('ICON BRANCH');
   });
 });

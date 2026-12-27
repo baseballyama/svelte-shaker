@@ -8,7 +8,7 @@
 
 import { walk, isSpace, type AnyNode } from './parse.js';
 import type { Literal } from './ir.js';
-import type { FileModel } from './model.js';
+import { isTypeOnlyNode, type FileModel } from './model.js';
 import { inSpans, type Span } from './dead.js';
 
 /**
@@ -88,6 +88,9 @@ export function collectFoldRefs(
     { parent: null, grandparent: null },
     {
       _(node, { state, next }) {
+        // A type is erased, and a literal in it is not valid TypeScript
+        // (`(mode: string) => void`, `typeof mode`).
+        if (isTypeOnlyNode(node)) return;
         // `style:NAME` shorthand carries no expression node (its `value` is the
         // boolean `true` marker), so an identifier walk never sees it; expand it
         // to `style:NAME={lit}` or the dropped prop would dangle.  Trim trailing
@@ -177,30 +180,36 @@ function foldRefFor(
   return { start: node.start, end: node.end, head: '', tail: '', memberObject };
 }
 
-/** True when an Identifier is a property key / member name, not a value read. */
+/** Nodes that name one of their members with a non-computed `key`. */
+const KEYED_MEMBERS = new Set([
+  'Property',
+  'PropertyDefinition',
+  'MethodDefinition',
+  'AccessorProperty',
+  'TSAbstractPropertyDefinition',
+  'TSAbstractMethodDefinition',
+  'TSAbstractAccessorProperty',
+]);
+
+/** Statements whose `label` lives in a namespace of its own. */
+const LABELLED = new Set(['LabeledStatement', 'BreakStatement', 'ContinueStatement']);
+
+/** True when an Identifier names a member, a label or an export, and reads nothing. */
 function isNonReference(node: AnyNode, parent: AnyNode | null): boolean {
   if (!parent) return false;
   if (parent.type === 'MemberExpression' && parent.property === node && !parent.computed)
     return true;
   if (
-    parent.type === 'Property' &&
+    KEYED_MEMBERS.has(parent.type) &&
     parent.key === node &&
     !parent.computed &&
     parent.shorthand !== true
   )
     return true;
-  // TS type-member name (`interface Props { NAME?: T }` / a `{ NAME: T }` type
-  // literal / a method signature). The key is a member NAME in a type position,
-  // never a value read of a prop, so folding a same-named prop's literal into it
-  // would corrupt the type (`width?: number` -> `36?: number`). Type text is erased
-  // at compile, so the old behavior was byte-wrong but not a runtime fault — still,
-  // the type member must keep its name. (`computed` keys `[expr]` ARE value reads.)
-  if (
-    (parent.type === 'TSPropertySignature' || parent.type === 'TSMethodSignature') &&
-    parent.key === node &&
-    !parent.computed
-  )
-    return true;
+  if (parent.type === 'TSEnumMember' && parent.id === node) return true;
+  if (LABELLED.has(parent.type) && parent.label === node) return true;
+  // `new.target` / `import.meta` spell keywords with Identifier nodes.
+  if (parent.type === 'MetaProperty') return true;
   // Import / export specifier slots are MODULE-EXPORT names, never a read of a
   // local prop value (`import { count as store }` -> `count` is the module's
   // export, not our prop).  Substituting a literal there is invalid syntax, so

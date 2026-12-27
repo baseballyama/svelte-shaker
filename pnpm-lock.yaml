@@ -40,6 +40,12 @@ importers:
         specifier: ^1.1.0
         version: 1.1.0(svelte@5.57.3)
     devDependencies:
+      '@sveltejs/adapter-static':
+        specifier: ^3.0.10
+        version: 3.0.10(@sveltejs/kit@2.70.3(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.5(@types/node@24.19.2)))(svelte@5.57.3)(typescript@7.0.2)(vite@8.3.5(@types/node@24.19.2)))
+      '@sveltejs/kit':
+        specifier: ^2.70.3
+        version: 2.70.3(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.5(@types/node@24.19.2)))(svelte@5.57.3)(typescript@7.0.2)(vite@8.3.5(@types/node@24.19.2))
       '@sveltejs/vite-plugin-svelte':
         specifier: ^7.3.1
         version: 7.3.1(svelte@5.57.3)(vite@8.3.5(@types/node@24.19.2))
@@ -146,8 +152,8 @@ importers:
         version: 8.3.5(@types/node@24.19.2)
     optionalDependencies:
       svelte-shaker-engine-scan-native:
-        specifier: ~0.4.0
-        version: 0.4.0
+        specifier: ~0.5.0
+        version: 0.5.0
 
 packages:
 
@@ -1868,8 +1874,8 @@ packages:
       svelte: ^4.0.0 || ^5.0.0-next.0
       typescript: ^5.0.0 || ^6.0.0
 
-  svelte-shaker-engine-scan-native@0.4.0:
-    resolution: {integrity: sha512-DmHkC5MHcJIQZj/hlI5hov4UwIwx2oryjZ9ITB091XouwEfw/hIR0RWZujn9sMoWTr3d0ABNH7k8DRUoBI9H2A==}
+  svelte-shaker-engine-scan-native@0.5.0:
+    resolution: {integrity: sha512-0hvg9b9EPolU40I/C+hyV3t0I03z7JOHyNKzVu1BqVOLims2f8wxZY0WwuAZj9WFr7Ak2lFM/LjXnIP4qfq4ww==}
     engines: {node: '>=22.23.1'}
 
   svelte-toolbelt@0.7.1:
@@ -2687,11 +2693,35 @@ snapshots:
     dependencies:
       '@sveltejs/kit': 2.70.3(@rsvelte/vite-plugin-svelte@0.5.3)(svelte@5.57.3)(typescript@7.0.2)(vite@8.3.5(@types/node@24.19.2))
 
+  '@sveltejs/adapter-static@3.0.10(@sveltejs/kit@2.70.3(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.5(@types/node@24.19.2)))(svelte@5.57.3)(typescript@7.0.2)(vite@8.3.5(@types/node@24.19.2)))':
+    dependencies:
+      '@sveltejs/kit': 2.70.3(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.5(@types/node@24.19.2)))(svelte@5.57.3)(typescript@7.0.2)(vite@8.3.5(@types/node@24.19.2))
+
   '@sveltejs/kit@2.70.3(@rsvelte/vite-plugin-svelte@0.5.3)(svelte@5.57.3)(typescript@7.0.2)(vite@8.3.5(@types/node@24.19.2))':
     dependencies:
       '@standard-schema/spec': 1.1.0
       '@sveltejs/acorn-typescript': 1.0.13(acorn@8.19.0)
       '@sveltejs/vite-plugin-svelte': '@rsvelte/vite-plugin-svelte@0.5.3(@rsvelte/vite-plugin-svelte@0.5.3)(svelte@5.57.3)(vite@8.3.5(@types/node@24.19.2))'
+      '@types/cookie': 0.6.0
+      acorn: 8.19.0
+      cookie: 0.6.0
+      devalue: 5.9.4
+      esm-env: 1.2.2
+      kleur: 4.1.5
+      magic-string: 0.30.21
+      mrmime: 2.0.1
+      set-cookie-parser: 3.2.1
+      sirv: 3.0.2
+      svelte: 5.57.3
+      vite: 8.3.5(@types/node@24.19.2)
+    optionalDependencies:
+      typescript: 7.0.2
+
+  '@sveltejs/kit@2.70.3(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3)(vite@8.3.5(@types/node@24.19.2)))(svelte@5.57.3)(typescript@7.0.2)(vite@8.3.5(@types/node@24.19.2))':
+    dependencies:
+      '@standard-schema/spec': 1.1.0
+      '@sveltejs/acorn-typescript': 1.0.13(acorn@8.19.0)
+      '@sveltejs/vite-plugin-svelte': 7.3.1(svelte@5.57.3)(vite@8.3.5(@types/node@24.19.2))
       '@types/cookie': 0.6.0
       acorn: 8.19.0
       cookie: 0.6.0
@@ -3553,7 +3583,7 @@ snapshots:
     transitivePeerDependencies:
       - picomatch
 
-  svelte-shaker-engine-scan-native@0.4.0:
+  svelte-shaker-engine-scan-native@0.5.0:
     optional: true
 
   svelte-toolbelt@0.7.1(svelte@5.57.3):

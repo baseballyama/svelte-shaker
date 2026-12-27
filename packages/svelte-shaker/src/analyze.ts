@@ -16,9 +16,10 @@ import {
   type Literal,
   type ResolvedEdge,
 } from './ir.js';
-import { computeDeadSpans, inSpans, type Span } from './dead.js';
+import { computeFoldSpans, inSpans, type FoldSpans } from './dead.js';
 import { buildModelFromInput, type FileModel } from './model.js';
 import {
+  keepsPassing,
   readCallSite,
   valueSetFor,
   type CallSite,
@@ -65,6 +66,33 @@ const ESCAPE_REASON = 'escapes as value (e.g. <svelte:component this={X}>)';
  * parse, or a user-declared `preserve` (docs §4.2, {@link AnalyzeInput.escaped}).
  * Kept byte-identical to the Rust engine's constant so the two agree. */
 const MODULE_ESCAPE_REASON = 'has a consumer outside the analyzed .svelte graph';
+
+/** Bail reason stamped on a component whose `<style>` sits next to DOM code. */
+const DOM_STYLE_REASON = 'has a <style> and a script that changes classes or attributes';
+
+/** Bail reason stamped on a component whose tag may denote another one. */
+const REBOUND_TAG_REASON = 'is rendered under a name its owner binds again';
+
+/**
+ * Stamp the bails that only the shake needs: nothing here makes a prop profile
+ * unknowable to {@link findNeverPassedProps}'s readers.
+ *  - A component whose code edits classes or attributes of its own markup.  Folding a
+ *    prop can turn a dynamic attribute into a static one, from which Svelte concludes
+ *    that a selector never matches; the script would have made it match.
+ *  - A component rendered under a tag its owner also binds elsewhere (`{#each list as
+ *    Widget}<Widget/>`).  Scopes are not modelled, so any such tag may be another
+ *    component, whose attributes must not be edited after this one's props.
+ */
+function stampShakeOnlyBails(models: Map<ComponentId, FileModel>): void {
+  const rebound = new Set<ComponentId>();
+  for (const model of models.values()) {
+    if (model.stylesFromScript) model.bailReasons.push(DOM_STYLE_REASON);
+    for (const { childId, node } of model.childCalls) {
+      if (model.shadowedNames.has(node.name!.split('.')[0]!)) rebound.add(childId);
+    }
+  }
+  for (const id of rebound) models.get(id)?.bailReasons.push(REBOUND_TAG_REASON);
+}
 
 /**
  * Stamp {@link MODULE_ESCAPE_REASON} on every model in `escaped` that exists in
@@ -144,6 +172,9 @@ export function analyzeInput(input: AnalyzeInput, parseCache?: ParseCache): Anal
   // non-`.svelte` module or a user `preserve`, docs §4.2) join the same
   // whole-component escape bail.
   stampModuleEscapes(models, input.escaped);
+  stampShakeOnlyBails(models);
+  const hiddenTransitions = [...models.values()].some((model) => model.hiddenTransitions);
+  for (const model of models.values()) model.hiddenTransitions = hiddenTransitions;
 
   return { models, plans: planFixpoint(models) };
 }
@@ -193,7 +224,7 @@ export function refinePlans(
   models: Map<ComponentId, FileModel>,
   plans: Map<ComponentId, ComponentPlan>,
 ): Map<ComponentId, ComponentPlan> {
-  return buildPlans(models, buildUsage(models, deadSpansForPlans(models, plans)), plans);
+  return buildPlans(models, buildUsage(models, foldSpansForPlans(models, plans)), plans);
 }
 
 /**
@@ -230,7 +261,7 @@ interface Usage {
  */
 function buildUsage(
   models: Map<ComponentId, FileModel>,
-  deadSpans: Map<ComponentId, Span[]>,
+  foldSpans: Map<ComponentId, FoldSpans>,
 ): Map<ComponentId, Usage> {
   const usage = new Map<ComponentId, Usage>();
   const usageOf = (id: ComponentId): Usage => {
@@ -243,12 +274,13 @@ function buildUsage(
   };
 
   for (const model of models.values()) {
-    const dead = deadSpans.get(model.id) ?? [];
+    const spans = foldSpans.get(model.id);
     for (const call of model.childCalls) {
       // Soundness: only EXCLUDE a site that is provably inside a dead span (by
       // the SAME predicate the transform uses). Live sites always count.
-      if (dead.length > 0 && inSpans(call.node, dead)) continue;
-      usageOf(call.childId).sites.push(readCallSite(call.node, model.id));
+      if (spans && inSpans(call.node, spans.dead)) continue;
+      const frozen = spans !== undefined && inSpans(call.node, spans.reemitted);
+      usageOf(call.childId).sites.push(readCallSite(call.node, model.id, frozen));
     }
   }
   return usage;
@@ -335,7 +367,7 @@ function buildPlans(
 /**
  * Fixpoint convergence test: the iteration is stable when every component's
  * foldable decisions (`constFold` + `narrow`) are unchanged.  Those two maps
- * fully determine the dead spans (via {@link computeDeadSpans}) and the editing,
+ * fully determine the dead spans (via {@link computeFoldSpans}) and the editing,
  * so equal decisions => identical next round.  `bail` is structural (it never
  * changes across rounds) but is cheap to include for safety.
  */
@@ -377,15 +409,15 @@ function literalArrayMapEqual(a: Map<string, Literal[]>, b: Map<string, Literal[
 }
 
 /**
- * Dead `{#if}` spans per component implied by `plans`, via the SAME shared
- * predicate the transform uses ({@link computeDeadSpans}).  A bailed component
- * folds nothing, so it has no dead spans.
+ * {@link FoldSpans} per component implied by `plans`, via the SAME shared
+ * predicate the transform uses ({@link computeFoldSpans}).  A bailed component
+ * folds nothing, so it has none.
  */
-export function deadSpansForPlans(
+export function foldSpansForPlans(
   models: Map<ComponentId, FileModel>,
   plans: Map<ComponentId, ComponentPlan>,
-): Map<ComponentId, Span[]> {
-  const out = new Map<ComponentId, Span[]>();
+): Map<ComponentId, FoldSpans> {
+  const out = new Map<ComponentId, FoldSpans>();
   for (const model of models.values()) {
     const plan = plans.get(model.id)!;
     if (plan.bail) continue;
@@ -393,12 +425,12 @@ export function deadSpansForPlans(
     // LOCAL binding name — so the fold/narrow maps (keyed by external prop name)
     // must be remapped here.  This MUST match the transform's own remap exactly,
     // or the fixpoint and the edit could disagree on what folds (unsound).
-    const spans = computeDeadSpans(
+    const spans = computeFoldSpans(
       model.ast.fragment,
       remapToLocalNames(plan.constFold, model),
       remapToLocalNames(plan.narrow, model),
     );
-    if (spans.length > 0) out.set(model.id, spans);
+    if (spans.dead.length > 0 || spans.reemitted.length > 0) out.set(model.id, spans);
   }
   return out;
 }
@@ -526,7 +558,7 @@ export function provenConstants(plan: ComponentPlan): Map<string, Literal> {
  * Whether a declared prop name is unsafe to fold/narrow/drop because it is also
  * bound elsewhere: shadowed by a local `let`/`function` or a template binder
  * (`{#each as}`, snippet params, `{#await then}`, `let:`, `{@const}`), or used as
- * a `{@debug}` argument (Svelte forbids a literal there). In those scopes the
+ * a `{@debug}` argument or `export { name }` (no literal can stand there). In those scopes the
  * name is a different entity, so folding it would corrupt the binding (often
  * invalid Svelte) — or WRITTEN TO (reassigned / `++` / destructure-assigned /
  * `bind:`), in which case it is not a constant and folding it changes what
@@ -535,7 +567,7 @@ export function provenConstants(plan: ComponentPlan): Map<string, Literal> {
  */
 export function isFoldBlockedName(model: FileModel, name: string): boolean {
   return (
-    model.shadowedNames.has(name) || model.debugNames.has(name) || model.writtenNames.has(name)
+    model.shadowedNames.has(name) || model.pinnedNames.has(name) || model.writtenNames.has(name)
   );
 }
 
@@ -550,8 +582,8 @@ function buildPlan(model: FileModel, u: Usage | undefined, ownerEnv: OwnerEnv): 
   }
   if (!model.props || model.props.length === 0) return plan;
   // NOTE: a `...rest` in the *callee* never captures the callee's own declared
-  // props — rest only holds UNDECLARED props (docs §4.1). So folding/dropping a
-  // declared prop stays sound even when `...rest` exists; we do not bail here.
+  // props — rest only holds UNDECLARED props (docs §4.1). So folding a declared prop
+  // stays sound even when `...rest` exists; dropping it needs `keepsPassing`, below.
   const sites = u?.sites ?? [];
   if (sites.length === 0) return plan; // entry / unused: leave as-is
 
@@ -575,7 +607,13 @@ function buildPlan(model: FileModel, u: Usage | undefined, ownerEnv: OwnerEnv): 
     // constant fold: a clean singleton value set is the foldable case.
     if (set.values.length === 1) {
       const only = set.values[0]!;
-      if (isFoldableValue(only)) plan.constFold.set(decl.name, only);
+      if (!isFoldableValue(only)) continue;
+      // A folded prop leaves `$props()`, which would hand a value some site still passes
+      // to `...rest`.  As a one-value set it keeps its place and decides the same branches.
+      const leaks =
+        model.hasRestProp && sites.some((site) => keepsPassing(site, decl.name, ownerEnv));
+      if (leaks) plan.narrow.set(decl.name, [only]);
+      else plan.constFold.set(decl.name, only);
       continue;
     }
     // value-set narrowing: >= 2 distinct literals with no dynamic/⊤ contribution is a fully
@@ -607,7 +645,7 @@ function buildPlan(model: FileModel, u: Usage | undefined, ownerEnv: OwnerEnv): 
 function pruneImplicitlyReadFolds(model: FileModel, plan: ComponentPlan): void {
   if (model.implicitReads.size === 0) return;
   for (;;) {
-    const dead = computeDeadSpans(
+    const { dead } = computeFoldSpans(
       model.ast.fragment,
       remapToLocalNames(plan.constFold, model),
       remapToLocalNames(plan.narrow, model),

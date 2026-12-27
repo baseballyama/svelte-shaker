@@ -20,7 +20,8 @@ vi.mock('svelte/compiler', async (importOriginal) => {
   return { ...orig, compile: compileSpy };
 });
 
-import { svelteShakerNativeWithMono, tryLoadNativeEngine } from '../src/native-engine';
+import { buildAnalyzeInput } from '../src/crawl';
+import { shakeInputNative, tryLoadNativeEngine } from '../src/native-engine';
 import { fsReadFile, fsResolve } from '../src/scan';
 
 const engine = tryLoadNativeEngine();
@@ -32,7 +33,8 @@ afterEach(() => compileSpy.mockClear());
 describe.skipIf(!engine)('native path makes no svelte/compiler size callback', () => {
   it('monomorphization fires (mono-correlated) with zero compile() calls', async () => {
     const entry = resolvePath(FIXTURES, 'mono-correlated', 'input', 'App.svelte');
-    const result = await svelteShakerNativeWithMono(engine!, entry, fsResolve, fsReadFile, MONO_ON);
+    const input = await buildAnalyzeInput(entry, fsResolve, fsReadFile);
+    const result = shakeInputNative(engine!, input, MONO_ON);
 
     // The gate ran and specialized (so the size proxy WAS consulted — in Rust)...
     expect(result.variants.size).toBeGreaterThan(0);

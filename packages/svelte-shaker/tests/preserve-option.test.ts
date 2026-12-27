@@ -110,10 +110,10 @@ async function bundle(pre: unknown[]): Promise<string> {
 
 describe('vite-plugin-svelte-shaker — `preserve` option', () => {
   it('folds the prop without preserve, keeps it once listed', async () => {
-    const plain = await bundle([shaker({ entries: ['.'] })]);
+    const plain = await bundle([shaker()]);
     expect(plain).not.toContain('P BRANCH'); // no consumer passes `p` → folded away
 
-    const preserved = await bundle([shaker({ entries: ['.'], preserve: ['./Widget.svelte'] })]);
+    const preserved = await bundle([shaker({ preserve: ['./Widget.svelte'] })]);
     expect(preserved).toMatch(IF_MACHINERY);
     expect(preserved).toContain('P BRANCH'); // `preserve` kept Widget's props, so `p` survives
   });

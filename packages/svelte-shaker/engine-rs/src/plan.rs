@@ -8,7 +8,7 @@ use hashbrown::{HashMap, HashSet};
 
 use crate::analyze::*;
 use crate::ast::*;
-use crate::dead_code::compute_dead_spans_ir;
+use crate::dead_code::{compute_fold_spans_ir, FoldSpans};
 use crate::eval::{Env, Literal, SetEnv};
 use crate::props::*;
 
@@ -78,7 +78,7 @@ impl ComponentPlan {
 }
 
 pub(crate) fn is_fold_blocked(model: &Model, name: &str) -> bool {
-    model.shadowed.contains(name) || model.debug.contains(name) || model.written.contains(name)
+    model.shadowed.contains(name) || model.pinned.contains(name) || model.written.contains(name)
 }
 
 /// Demote to `narrow` every folded prop that is read IMPLICITLY
@@ -104,7 +104,7 @@ fn prune_implicitly_read_folds(model: &Model, plan: &mut ComponentPlan) {
     loop {
         let env = remap_to_local_names(&plan.const_env(), model);
         let set_env = remap_to_local_names(&plan.set_env(), model);
-        let dead = compute_dead_spans_ir(&model.ir.fragment, &env, &set_env);
+        let dead = compute_fold_spans_ir(&model.ir.fragment, &env, &set_env).dead;
         let mut changed = false;
         for decl in props {
             let local = match &decl.local {
@@ -162,7 +162,7 @@ pub(crate) fn remap_to_local_names<V: Clone>(map: &HashMap<String, V>, model: &M
 
 pub(crate) fn build_plan(
     model: &Model,
-    sites: Option<&Vec<(&CallSite, &str)>>,
+    sites: Option<&Vec<LiveSite>>,
     owner_envs: &OwnerEnvs,
 ) -> ComponentPlan {
     let mut plan = ComponentPlan::empty();
@@ -199,7 +199,18 @@ pub(crate) fn build_plan(
         }
         if len == 1 {
             let v = plan.value_sets.last().unwrap().1.values[0].clone();
-            plan.const_fold.push((decl.name.clone(), v));
+            if !v.is_foldable() {
+                continue;
+            }
+            // A folded prop leaves `$props()`, which would hand a value some site still
+            // passes to `...rest`. As a one-value set it keeps its place and decides the
+            // same branches.
+            let has_rest = model.props_info.as_ref().is_some_and(|p| p.has_rest);
+            if has_rest && sites.iter().any(|site| keeps_passing(site, &decl.name, owner_envs)) {
+                plan.narrow.push((decl.name.clone(), vec![v]));
+            } else {
+                plan.const_fold.push((decl.name.clone(), v));
+            }
         } else if len >= 2 {
             let vs = plan.value_sets.last().unwrap().1.values.clone();
             plan.narrow.push((decl.name.clone(), vs));
@@ -257,7 +268,9 @@ pub(crate) struct Model {
     /// Source-only, computed once here; the transform gates its use on the plan.
     pub(crate) unread_declared: HashSet<String>,
     pub(crate) shadowed: HashSet<String>,
-    pub(crate) debug: HashSet<String>,
+    /// Names read where only a bare identifier may stand (`{@debug name}`,
+    /// `export { name }`) — never folded (see `is_fold_blocked`).
+    pub(crate) pinned: HashSet<String>,
     /// Prop names the component WRITES TO — never folded (see `is_fold_blocked`).
     pub(crate) written: HashSet<String>,
     /// Bindings read through a non-identifier position (`$name`, `<name/>`,
@@ -271,6 +284,14 @@ pub(crate) struct Model {
     /// Flat call-site records for every rendered child, in source order.
     pub(crate) child_calls: Vec<ChildCall>,
     pub(crate) escaped: Vec<String>,
+    /// The component has a `<style>` and code that edits classes or attributes of a DOM
+    /// node, so its markup does not say which selectors match (see `edits_dom`).
+    pub(crate) styles_from_script: bool,
+    /// Whatever a component, snippet or slot renders may carry a local transition. Built
+    /// from this file alone (`may_render_transition`), then `stamp_hidden_transitions`
+    /// makes it a fact of the whole program: that content is written in another place or
+    /// file.
+    pub(crate) hidden_transitions: bool,
     pub(crate) bail_reasons: Vec<String>,
 }
 
@@ -283,12 +304,12 @@ pub(crate) fn build_model_full(id: &str, ast: Value, edges: &[&Value]) -> Model 
     // `template_bindings_ir` stays a Value walk; embedded template JS is delegated to
     // the same Value `collect_written`.
     let ir_root = crate::ir::from_value(&ast);
-    let (shadowed_vec, debug_vec, written_vec) = template_bindings_ir(&ast, &ir_root);
+    let (shadowed_vec, pinned_vec, written_vec) = template_bindings_ir(&ast, &ir_root);
     let shadowed: HashSet<String> = shadowed_vec.into_iter().collect();
-    let debug: HashSet<String> = debug_vec.into_iter().collect();
+    let pinned: HashSet<String> = pinned_vec.into_iter().collect();
     let written: HashSet<String> = written_vec.into_iter().collect();
     let implicit_reads = collect_implicit_reads(&ast);
-    let unread_declared = compute_unread_declared(&ast, &props_info, &shadowed, &debug, &written, &implicit_reads);
+    let unread_declared = compute_unread_declared(&ast, &props_info, &shadowed, &pinned, &written, &implicit_reads);
     let props_declaration = props_info.as_ref().map(|p| p.declaration.clone()).unwrap_or(Value::Null);
     let script_const_env = compute_script_const_env(&ast, &props_declaration, &written);
     let mut bail_reasons = component_bail(&ast);
@@ -340,6 +361,9 @@ pub(crate) fn build_model_full(id: &str, ast: Value, edges: &[&Value]) -> Model 
             }
         }
     });
+    let props_pattern = props_info.as_ref().map(|p| &p.pattern);
+    let styles_from_script = !get(&ast, "css").is_null() && edits_dom(&ast, props_pattern);
+    let hidden_transitions = may_render_transition(&ast, &imports, &shadowed);
     let imported = imported_locals(&ast);
     let escaped = escaped_components_ir(&ast, &ir_root, &imports, &imported, &namespace_locals(&ast));
     Model {
@@ -350,12 +374,14 @@ pub(crate) fn build_model_full(id: &str, ast: Value, edges: &[&Value]) -> Model 
         reachable_inputs,
         unread_declared,
         shadowed,
-        debug,
+        pinned,
         written,
         implicit_reads,
         script_const_env,
         child_calls,
         escaped,
+        styles_from_script,
+        hidden_transitions,
         bail_reasons,
     }
 }
@@ -385,30 +411,63 @@ pub(crate) fn stamp_module_escapes(models: &mut [Model], input: &Value) {
     }
 }
 
-pub(crate) type Usage<'a> = HashMap<&'a str, Vec<(&'a CallSite, &'a str)>>;
+/// Stamp the bails that only the shake needs: nothing here makes a prop profile
+/// unknowable to [`find_never_passed_props`]. Mirrors analyze.ts `stampShakeOnlyBails`.
+///  - A component whose code edits classes or attributes of its own markup. Folding a
+///    prop can turn a dynamic attribute into a static one, from which Svelte concludes
+///    that a selector never matches; the script would have made it match.
+///  - A component rendered under a tag its owner also binds elsewhere (`{#each list as
+///    Widget}<Widget/>`). Scopes are not modelled, so any such tag may be another
+///    component, whose attributes must not be edited after this one's props.
+pub(crate) fn stamp_shake_only_bails(models: &mut [Model]) {
+    let mut rebound: HashSet<String> = HashSet::new();
+    for m in models.iter_mut() {
+        if m.styles_from_script {
+            m.bail_reasons.push(DOM_STYLE_REASON.to_string());
+        }
+        for call in &m.child_calls {
+            if m.shadowed.contains(call.node.name.split('.').next().unwrap_or_default()) {
+                rebound.insert(call.child_id.clone());
+            }
+        }
+    }
+    for m in models.iter_mut() {
+        if rebound.contains(&m.id) {
+            m.bail_reasons.push(REBOUND_TAG_REASON.to_string());
+        }
+    }
+}
 
-pub(crate) fn build_usage<'a>(models: &'a [Model], dead: &HashMap<String, Vec<Span>>) -> Usage<'a> {
+pub(crate) fn stamp_hidden_transitions(models: &mut [Model]) {
+    let hidden_transitions = models.iter().any(|m| m.hidden_transitions);
+    for m in models.iter_mut() {
+        m.hidden_transitions = hidden_transitions;
+    }
+}
+
+pub(crate) type Usage<'a> = HashMap<&'a str, Vec<LiveSite<'a>>>;
+
+pub(crate) fn build_usage<'a>(models: &'a [Model], fold_spans: &HashMap<String, FoldSpans>) -> Usage<'a> {
     // Each owner's (child_id, call_site) pairs are independent; compute them per model
     // (fanned across cores on native), then group. `par_iter().collect()` keeps the
     // per-model order, and grouping walks models in order, so each child profile's
     // call-site order is identical to the sequential build (it feeds mono's
     // first-caller keying, so the order must not drift).
-    let one = |model: &'a Model| -> Vec<(&'a str, (&'a CallSite, &'a str))> {
-        let empty = Vec::new();
-        let spans = dead.get(&model.id).unwrap_or(&empty);
+    let one = |model: &'a Model| -> Vec<(&'a str, LiveSite<'a>)> {
+        let spans = fold_spans.get(&model.id);
         model
             .child_calls
             .iter()
             .filter_map(|call| {
-                if !spans.is_empty() && span_in_spans(call.node.span, spans) {
-                    None // folded-away call site: excluded from the child's profile
-                } else {
-                    Some((call.child_id.as_str(), (&call.site, model.id.as_str())))
+                if spans.is_some_and(|s| span_in_spans(call.node.span, &s.dead)) {
+                    return None; // folded-away call site: excluded from the child's profile
                 }
+                let frozen = spans.is_some_and(|s| span_in_spans(call.node.span, &s.reemitted));
+                Some((call.child_id.as_str(), LiveSite { site: &call.site, owner: &model.id, frozen }))
             })
             .collect()
     };
-    let per_model: Vec<Vec<(&str, (&CallSite, &str))>> = {
+    let per_model: Vec<Vec<(&str, LiveSite)>> = {
         use rayon::prelude::*;
         models.par_iter().map(one).collect()
     };
@@ -486,20 +545,20 @@ pub(crate) fn build_plans(models: &[Model], usage: &Usage<'_>, prev: &Plans) -> 
     }
 }
 
-pub(crate) fn dead_spans_for_plans(models: &[Model], plans: &Plans) -> HashMap<String, Vec<Span>> {
+pub(crate) fn fold_spans_for_plans(models: &[Model], plans: &Plans) -> HashMap<String, FoldSpans> {
     // Dead spans are derived from the TEMPLATE, which references props by their
     // LOCAL binding name — so the fold/narrow envs (keyed by external prop name)
     // must be remapped here.  This MUST match the transform's own remap exactly,
     // or the fixpoint and the edit could disagree on what folds (unsound).
-    let one = |model: &Model| -> Option<(String, Vec<Span>)> {
+    let one = |model: &Model| -> Option<(String, FoldSpans)> {
         let plan = &plans[&model.id];
         if plan.bail {
             return None;
         }
         let env = remap_to_local_names(&plan.const_env(), model);
         let set_env = remap_to_local_names(&plan.set_env(), model);
-        let spans = compute_dead_spans_ir(&model.ir.fragment, &env, &set_env);
-        if spans.is_empty() {
+        let spans = compute_fold_spans_ir(&model.ir.fragment, &env, &set_env);
+        if spans.dead.is_empty() && spans.reemitted.is_empty() {
             None
         } else {
             Some((model.id.clone(), spans))
@@ -536,8 +595,8 @@ pub(crate) fn run_fixpoint(models: &[Model]) -> Plans {
     let mut plans = build_plans(models, &build_usage(models, &HashMap::new()), &no_plans);
     let bound = fixpoint_iteration_bound(models.len());
     for _ in 0..bound {
-        let dead = dead_spans_for_plans(models, &plans);
-        let next = build_plans(models, &build_usage(models, &dead), &plans);
+        let fold_spans = fold_spans_for_plans(models, &plans);
+        let next = build_plans(models, &build_usage(models, &fold_spans), &plans);
         if plans_equal(&plans, &next) {
             plans = next;
             break;
@@ -618,7 +677,7 @@ pub fn find_never_passed_props(input: &Value) -> Value {
         for decl in props {
             let maybe_passed = sites
                 .iter()
-                .any(|(site, _)| site.had_spread || site.explicit.contains_key(&decl.name));
+                .any(|live| live.site.had_spread || live.site.explicit.contains_key(&decl.name));
             if maybe_passed {
                 continue;
             }

@@ -70,7 +70,6 @@ fn is_import_specifier_position(parent: &Value) -> bool {
         Some("ImportSpecifier")
             | Some("ImportDefaultSpecifier")
             | Some("ImportNamespaceSpecifier")
-            | Some("ExportSpecifier")
     )
 }
 /// Mirror of engine-rs `is_value_use`.
@@ -92,10 +91,10 @@ fn is_value_use(node: &Value, parent: Option<&Value>) -> bool {
     {
         return false;
     }
-    if is_import_specifier_position(p) {
-        return false;
+    if str_eq(p, "type", "ExportSpecifier") {
+        return same_node(get(p, "local"), node);
     }
-    true
+    !is_import_specifier_position(p)
 }
 /// Mirror of engine-rs `is_type_only_node`.
 fn is_type_only_node(node: &Value) -> bool {

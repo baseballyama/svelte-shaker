@@ -8,7 +8,7 @@
 // a cascade).  So the decision for a single if/else-if chain lives here, once,
 // and is consumed by both:
 //   - transform.ts turns a `ChainDecision` into MagicString edits.
-//   - computeDeadSpans() turns the same decisions into the spans of source that
+//   - computeFoldSpans() turns the same decisions into the spans of source that
 //     genuinely vanish from the output (used to drop call sites in dead code).
 // ----------------------------------------------------------------------
 
@@ -305,10 +305,17 @@ export function inSpans(node: AnyNode, spans: Span[]): boolean {
   return spans.some(([a, b]) => node.start >= a && node.end <= b);
 }
 
+/** Where folding a component's `{#if}` chains leaves its source. */
+export interface FoldSpans {
+  /** Markup that vanishes from the output. */
+  dead: Span[];
+  /** Collapsed chains: what survives of one is re-emitted in a single edit, so no later
+   * edit can reach inside it. */
+  reemitted: Span[];
+}
+
 /**
- * Compute the source spans that genuinely vanish from a component's output when
- * its plan is applied — i.e. the markup deleted by dead-`{#if}` folding.  This
- * is the SAME predicate the transform uses (both go through {@link decideChain}),
+ * Compute what a component's plan does to its `{#if}` chains.  `dead` is the SAME predicate the transform uses (both go through {@link decideChain}),
  * so a call site is excluded from a child's prop profile iff the transform would
  * actually delete it (docs §2.1 cascade).
  *
@@ -316,13 +323,14 @@ export function inSpans(node: AnyNode, spans: Span[]): boolean {
  * (nested blocks can still fold); a chain we rewrote/collapsed is not, and its
  * span is skipped on later visits via `inSpans`.
  */
-export function computeDeadSpans(
+export function computeFoldSpans(
   fragment: AnyNode,
   env: Map<string, Literal>,
   setEnv: Map<string, Literal[]>,
-): Span[] {
-  if (env.size === 0 && setEnv.size === 0) return [];
+): FoldSpans {
   const dead: Span[] = [];
+  const reemitted: Span[] = [];
+  if (env.size === 0 && setEnv.size === 0) return { dead, reemitted };
   walk<null>(fragment, null, {
     IfBlock(node, { next }) {
       // `elseif` IfBlocks are the continuation of a chain we already own from
@@ -330,8 +338,9 @@ export function computeDeadSpans(
       if (node.elseif || inSpans(node, dead)) return;
       const decision = decideChain(node, env, setEnv);
       for (const r of decision.removed) dead.push(r);
+      if (decision.kept) reemitted.push(decision.span);
       if (decision.recurse) next();
     },
   });
-  return dead;
+  return { dead, reemitted };
 }

@@ -6,6 +6,7 @@ use serde_json::Value;
 use hashbrown::{HashMap, HashSet};
 
 use crate::ast::*;
+use crate::analyze::is_local_transition;
 use crate::css::shake_css;
 use crate::dead_code::{decide_chain, is_full_removal, ChainDecision};
 use crate::eval::{evaluate, Env, Literal, SetEnv};
@@ -181,11 +182,55 @@ pub(crate) struct SeamCtx<'a> {
     pub(crate) index: usize,
     pub(crate) preserve: bool,
     pub(crate) element: Option<&'a str>,
+    /// The chain is direct content of a component, which passes it on as `children`.
+    pub(crate) in_component: bool,
+    /// See `Model::hidden_transitions`; the same for every chain of the program.
+    pub(crate) hidden_transitions: bool,
+}
+
+/// A chain that renders nothing yet still counts as content of a component.
+const CONTENT_PLACEHOLDER: &str = "{#if false}{/if}";
+
+/// Does a sibling of the chain certainly make the component's body non-empty? Another
+/// `{#if}` may be removed too, so it does not. Mirrors whitespace.ts `hasOtherContent`.
+fn has_other_content(seam: SeamCtx, edits: &MagicEdit) -> bool {
+    seam.siblings
+        .unwrap_or_default()
+        .iter()
+        .any(|node| type_of(node) != Some("IfBlock") && is_implicit_content(node, edits))
+}
+
+/// Does this direct child of a component give it `children`? Errs towards "no" (a
+/// needless placeholder renders nothing). Mirrors whitespace.ts `isImplicitContent`.
+fn is_implicit_content(node: &Value, edits: &MagicEdit) -> bool {
+    // Nodes that render nothing, or belong to something other than the default slot.
+    if matches!(
+        type_of(node),
+        Some("Comment" | "SnippetBlock" | "ConstTag" | "DeclarationTag" | "DebugTag")
+    ) || is_whitespace_text(node, edits)
+    {
+        return false;
+    }
+    !arr(node, "attributes").iter().any(|a| str_eq(a, "type", "Attribute") && str_eq(a, "name", "slot"))
+}
+
+/// Node types whose direct content is passed on as `children`.
+fn is_component(node: &Value) -> bool {
+    matches!(type_of(node), Some("Component" | "SvelteComponent" | "SvelteSelf"))
 }
 
 /// Delete a chain that renders nothing, compensating the seam (see transform.ts
 /// `removeChain`) so the rendered whitespace is unchanged.
+///
+/// A component receives `children` as soon as its body holds any content, even an
+/// `{#if}` that renders nothing, and may test for it. When the chain is all that
+/// certainly makes the body non-empty, a placeholder takes its place.
 pub(crate) fn remove_chain(removed: &[Span], span: Span, edits: &mut MagicEdit, dead: &mut Vec<Span>, seam: SeamCtx) {
+    if seam.in_component && !has_other_content(seam, edits) {
+        edits.overwrite(span.0 as usize, span.1 as usize, CONTENT_PLACEHOLDER);
+        dead.push(span);
+        return;
+    }
     // Never compensate under preserved whitespace (plain deletion is byte-exact)
     // nor inside a text-free parent (`<tr>`, `<tbody>`, …), where Svelte rejects the
     // `{" "}` text child and the whitespace rendered nothing to begin with.
@@ -204,6 +249,34 @@ pub(crate) fn remove_chain(removed: &[Span], span: Span, edits: &mut MagicEdit, 
     }
 }
 
+/// Does this arm mean something else without a block around it? Its declarations would
+/// join the surrounding scope (where `{@const}` may not even be legal), and a local
+/// transition would play with the next block out instead of staying still when that one
+/// creates both. With `hidden_transitions`, anything rendered indirectly (content written
+/// in another place, or in another file) may hold one; `<svelte:component>` always may,
+/// since its component can come from anywhere. Mirrors transform.ts `needsBlock`.
+fn needs_block(arm: &Value, hidden_transitions: bool) -> bool {
+    if arr(arm, "nodes")
+        .iter()
+        .any(|n| matches!(type_of(n), Some("ConstTag" | "DeclarationTag" | "SnippetBlock")))
+    {
+        return true;
+    }
+    // Blocks a local transition below them belongs to, instead of to one further out.
+    let not_owner = |n: &Value| !matches!(type_of(n), Some("IfBlock" | "EachBlock" | "AwaitBlock" | "KeyBlock"));
+    let mut found = false;
+    walk_parented_pruned(arm, None, &not_owner, &mut |node, _| {
+        found |= is_local_transition(node)
+            || type_of(node) == Some("SvelteComponent")
+            || (hidden_transitions
+                && matches!(
+                    type_of(node),
+                    Some("Component" | "SvelteSelf" | "RenderTag" | "SlotElement")
+                ));
+    });
+    found
+}
+
 pub(crate) fn apply_chain(
     decision: &ChainDecision,
     env: &Env,
@@ -219,18 +292,25 @@ pub(crate) fn apply_chain(
 ) {
     pruned.extend(decision.removed.iter().copied());
     if let Some(frag) = &decision.kept {
-        let mut text = fragment_source(edits, frag, env);
+        let source = fragment_source(edits, frag, env);
         // Strip the kept arm's leading/trailing whitespace (block-fragment edges,
         // trimmed in the original) so splicing it inline does not gain a space.
-        if !seam.preserve {
-            text = text.trim().to_string();
-        }
+        let text = if seam.preserve { source.as_str() } else { source.trim() };
         // A kept arm that renders nothing behaves like a full removal.
-        if text.is_empty() && !seam.preserve {
+        if text.is_empty() && (!seam.preserve || seam.in_component) {
             remove_chain(&[decision.span], decision.span, edits, dead, seam);
             return;
         }
-        edits.overwrite(decision.span.0 as usize, decision.span.1 as usize, &text);
+        // An arm of nothing but comments or `{@debug}` gives a component no `children`;
+        // the block around it did.
+        let loses_children =
+            seam.in_component && !arr(frag, "nodes").iter().any(|n| is_implicit_content(n, edits));
+        let (from, to) = (decision.span.0 as usize, decision.span.1 as usize);
+        if needs_block(frag, seam.hidden_transitions) || loses_children {
+            edits.overwrite(from, to, &format!("{{#if true}}{source}{{/if}}"));
+        } else {
+            edits.overwrite(from, to, text);
+        }
         dead.push(decision.span);
         return;
     }
@@ -274,7 +354,7 @@ pub(crate) fn fold_if_blocks<'a>(
                     // kept head: the `{#if}` is transparent to the content model, so its
                     // children stay in the same parent element.
                     for v in map.values() {
-                        fold_if_blocks(v, env, set_env, edits, dead, pruned, SeamCtx { siblings: None, index: 0, ..seam });
+                        fold_if_blocks(v, env, set_env, edits, dead, pruned, SeamCtx { siblings: None, index: 0, in_component: false, ..seam });
                     }
                 }
                 return;
@@ -284,6 +364,9 @@ pub(crate) fn fold_if_blocks<'a>(
                 index: 0,
                 preserve: seam.preserve || is_preserve_element(node),
                 element: child_parent_element(node, seam.element),
+                // Reaches the direct content through the component's Fragment only.
+                in_component: is_component(node) || (type_of(node) == Some("Fragment") && seam.in_component),
+                hidden_transitions: seam.hidden_transitions,
             };
             for v in map.values() {
                 fold_if_blocks(v, env, set_env, edits, dead, pruned, child);
@@ -293,11 +376,21 @@ pub(crate) fn fold_if_blocks<'a>(
     }
 }
 
-pub(crate) fn fold_ternaries(node: &Value, env: &Env, edits: &mut MagicEdit, dead: &mut Vec<Span>) {
+/// Does the taken arm need parentheses where the conditional stood? An arm is written
+/// with its own when it is a comma expression, which its span leaves out; and where a
+/// statement may stand, a leading `{` would open a block (`() => on ? { a } : b`). Mirrors
+/// transform.ts `needsParens`.
+fn needs_parens(arm: &Value, parent: Option<&Value>, edits: &MagicEdit) -> bool {
+    type_of(arm) == Some("SequenceExpression")
+        || (edits.unit_at(off(arm, "start") as usize) == Some(b'{' as u16)
+            && matches!(parent.and_then(type_of), Some("ArrowFunctionExpression" | "ExpressionStatement")))
+}
+
+pub(crate) fn fold_ternaries(node: &Value, parent: Option<&Value>, env: &Env, edits: &mut MagicEdit, dead: &mut Vec<Span>) {
     match node {
         Value::Array(items) => {
             for v in items {
-                fold_ternaries(v, env, edits, dead);
+                fold_ternaries(v, parent, env, edits, dead);
             }
         }
         Value::Object(map) => {
@@ -308,18 +401,19 @@ pub(crate) fn fold_ternaries(node: &Value, env: &Env, edits: &mut MagicEdit, dea
                 match evaluate(get(node, "test"), env) {
                     None => {
                         for v in map.values() {
-                            fold_ternaries(v, env, edits, dead);
+                            fold_ternaries(v, Some(node), env, edits, dead);
                         }
                     }
                     Some(t) => {
                         let taken = if t.is_truthy() { get(node, "consequent") } else { get(node, "alternate") };
                         if taken.is_null() {
                             for v in map.values() {
-                                fold_ternaries(v, env, edits, dead);
+                                fold_ternaries(v, Some(node), env, edits, dead);
                             }
                             return;
                         }
                         let text = substituted_slice(edits, off(taken, "start"), off(taken, "end"), &[taken], env);
+                        let text = if needs_parens(taken, parent, edits) { format!("({text})") } else { text };
                         edits.overwrite(off(node, "start") as usize, off(node, "end") as usize, &text);
                         dead.push((off(node, "start"), off(node, "end")));
                     }
@@ -327,7 +421,7 @@ pub(crate) fn fold_ternaries(node: &Value, env: &Env, edits: &mut MagicEdit, dea
                 return;
             }
             for v in map.values() {
-                fold_ternaries(v, env, edits, dead);
+                fold_ternaries(v, Some(node), env, edits, dead);
             }
         }
         _ => {}
@@ -723,10 +817,17 @@ pub(crate) fn shake_body(
     // also holds collapse spans whose kept arm is re-emitted verbatim.  Only the
     // vanished regions may be excluded from the CSS possible-class set (§PR8).
     let mut pruned: Vec<Span> = seed_dead.to_vec();
-    let root_seam = SeamCtx { siblings: None, index: 0, preserve: has_preserve_whitespace_option(fragment), element: None };
+    let root_seam = SeamCtx {
+        siblings: None,
+        index: 0,
+        preserve: has_preserve_whitespace_option(fragment),
+        element: None,
+        in_component: false,
+        hidden_transitions: model.hidden_transitions,
+    };
     fold_if_blocks(fragment, &local_env, &local_set_env, edits, &mut dead, &mut pruned, root_seam);
     if !local_env.is_empty() {
-        fold_ternaries(fragment, &local_env, edits, &mut dead);
+        fold_ternaries(fragment, None, &local_env, edits, &mut dead);
     }
     for r in collect_prop_refs(model, &local_env, &dead, edits) {
         let text = format!("{}{}{}", r.head, fold_source(&local_env[&r.name], r.member_object), r.tail);

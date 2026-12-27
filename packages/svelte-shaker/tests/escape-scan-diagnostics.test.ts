@@ -205,29 +205,16 @@ async function bundleWith(warnings: string[], pre: unknown[]): Promise<void> {
       minify: false,
       reportCompressedSize: false,
       target: 'esnext',
-      // broken.tsx just sits on disk for the FS scan to hit; main.ts is the entry.
       rollupOptions: { input: join(BASE, 'main.ts') },
     },
     plugins: [...pre, svelte({ compilerOptions: { runes: true } })] as any,
-  }).catch(() => {
-    // A missing rollup input entry can still error; the warnings we assert on are
-    // emitted in `buildStart` before that, so ignore the build outcome here.
   });
 }
 
-describe('vite-plugin-svelte-shaker — scan warnings', () => {
-  it('warns (with the file path) about a module the scan cannot parse', async () => {
-    const warnings: string[] = [];
-    await bundleWith(warnings, [shaker({ entries: ['.'] })]);
-    const w = warnings.find((m) => m.includes('could not parse'));
-    expect(w, warnings.join('\n')).toBeDefined();
-    expect(w).toContain('broken.tsx');
-    expect(w).toContain('preserve');
-  });
-
+describe('vite-plugin-svelte-shaker — `preserve` warnings', () => {
   it('warns about a `preserve` entry that matched no component', async () => {
     const warnings: string[] = [];
-    await bundleWith(warnings, [shaker({ entries: ['.'], preserve: ['./Nope.svelte'] })]);
+    await bundleWith(warnings, [shaker({ preserve: ['./Nope.svelte'] })]);
     const w = warnings.find((m) => m.includes('matched no component'));
     expect(w, warnings.join('\n')).toBeDefined();
     expect(w).toContain('./Nope.svelte');
