@@ -43,7 +43,7 @@ CSS の消失も見つかり、同じテストで塞いだ。
 | JS プラグイン | Rust へ橋渡しする層は `rolldown_binding` にあり、`publish = false`。crates.io の `rolldown` だけでは動かせず、再実装が要る |
 | Vite の内蔵プラグイン | `import.meta.glob` や alias などは Rust 実装で、対応する crate の大半が未公開。JS から個別に呼び出せないものも多い |
 | サポート | rolldown の公式方針で、crate は semver 対象外、ドキュメントなし、Rust 利用者固有の issue は close |
-| oxc の版 | rolldown は 0.164、手元の rsvelte は 0.157、現エンジンは 0.149。AST 型は共有できない |
+| oxc の版 | rolldown は 0.164、作り直し後の rsvelte は 0.163、現エンジンは 0.149。AST 型は共有できない |
 | サイズ | darwin-arm64 で rolldown binding が 23.1 MB、現エンジンが 6.4 MB |
 
 rolldown_binding を版ごとに fork して追従すれば原理的には可能だが、Vite の更新のたびに追従が必要になる。
@@ -165,13 +165,45 @@ JS モジュールの内容が変わっただけでは失敗しない。ビル�
 | `link`（新規） | `CapturedGraph` から §4.3 の規則で辺と escape を作る。JS モジュールは oxc で直接パース |
 | `eval` / `plan` / `dead_code` / `css` / `mono` / `reverse` / `unread` | アルゴリズムを維持。まず `Value` のまま動かし、後から型付き AST へ移す |
 | `transform`（span 編集） | そのまま再利用。rsvelte の printer は可逆でないため使わない |
-| 束縛・書き込み・store の解析 | rsvelte の `analyze_component` への置換を検討。`Binding` が参照と変更の span を持つ |
+| 束縛・書き込み・store の解析 | rsvelte の `Resolution`（oxc の `Scoping` に基づく）への置換を検討。書き込み数、変更数、参照の span を持つ |
 | 最終の妥当性検査 | 引き続き `svelte/compiler`。JS Shell が、変更したファイルだけに適用 |
 
-rsvelte の JS 式は oxc の AST ではなく独自の `JsNode` なので、「全部 oxc の AST で歩く」設計にはならない。
+新しい rsvelte は JS 式を oxc の AST で持つので、`<script>` とテンプレート内の式は、JS モジュールと同じ型で歩ける。
 
 **配布**：TS エンジンを消すと、prebuilt のない環境の受け皿がなくなる。同じ crate の WASM 版を用意し、
 fallback と playground（現在 TS エンジンをブラウザで実行）の両方に使う。
+
+### 5.1 新しい rsvelte への移行
+
+native エンジンが依存する `rsvelte_core` は、rsvelte の作り直しで廃止された（最後の版は `202af6f2aa`）。
+今後の修正は届かないので、作り直し後の crate へ移す。
+
+2026-12-27 に rsvelte `08285bec` で試作し、次を測った。
+
+| 項目 | 結果 |
+| --- | --- |
+| 必要な API | 揃っている。`rsvelte_svelte_compile` の `parse`（modern AST の JSON）と `compile`、`rsvelte_svelte_semantic` の `resolve_alone`。外部の crate から git 依存として使う（crates.io には出ていない） |
+| `parse` と `svelte/compiler` 5.63.0 の一致 | このリポジトリと npm のライブラリ計 1,171 ファイル（うち `export let` などの legacy 構文 748）で 1,170 が一致。残る 1 件は `importKind: "value"` の有無で、エンジンは読まない |
+| 比較の条件 | `loc` とコメントを除き、正規表現と BigInt は `value` 以外で比べた。正規表現の `value` は公式が `{}`、新版が `null` になる |
+| 公式が拒否するソース | rsvelte の corpus 3,042 ファイルのうち 142 を、新版は受理した。最終検査を `svelte/compiler` に残す理由になる |
+| legacy コンポーネントの `compile` | 748 件すべて失敗。対象外と明記されている。`own_size` が `None` になり、特殊化を見送るだけで、出力は壊れない |
+| 深い入れ子 | 330 KB の 1 ファイルで、`parse` の JSON 出力と `compile` がスタックを使い切り、**プロセスごと落ちた**（8 MB で発生、256 MB では成功）。構文木を作るだけなら 2 MB で足りる。現エンジンは同じ入力を解析エラーとして返す |
+
+rsvelte の corpus（珍しい構文を集めたもの）では、両者が受理したファイルのうち 29 件で AST が違い、別の 1 件は新版だけが
+拒否した。見た範囲では `optional` の有無や抽象メソッドの型名の差だが、全件は確認していない。手順 4 で 1 件ずつ確認する。
+
+未測定：同条件での速度比較、`own_size` が変わることによる特殊化の判定の変化、WASM 版エンジンの大きさ。
+
+**スタックあふれは移行の前提条件**である。`catch_unwind` では防げず、利用者のビルドが理由も出さずに落ちる。
+rsvelte 側で、JSON 出力と `compile` の再帰にスタックの追加確保を入れてから移行する。
+
+**JS エンジンとの一致**も制約になる。特殊化の判定は `own_size` の大小で決まり、JS エンジンは
+`@rsvelte/compiler` 0.12.6、native は同じ版の crate を使って揃えている。後継の `@rsvelte/rsvelte` は Node 26 以上と
+特定の svelte 1 版を要求するので、公開パッケージの依存にはできない。native だけを移すと判定がずれうるため、
+**移行は TS エンジンの削除と同じリリースで出す**（§9）。
+
+移すのは `ShakeSession` だけでよい。`scan`、`scanProfile`、`scanViaValue`、`ScanDaemon`、`parseFiles`、`irComponentTags`
+は製品コードから呼ばれず、テストしか使わないので、`typed_scan.rs` ごと削除する。
 
 ## 6. 公開 API
 
@@ -185,7 +217,7 @@ fallback と playground（現在 TS エンジンをブラウザで実行）の�
 | `svelteShaker(entries, resolve, readFile)` | `CapturedGraph` を受ける 1 関数に統一 |
 | `svelte-shaker/node`（FS 走査） | 廃止し、`svelte-shaker/lint` を新設（§7） |
 
-`engine` / `parser` は手順 5 まで維持する。既存の設定は throw するようになるため破壊的変更であり、changeset と移行メッセージが必要。
+`engine` / `parser` は手順 6 まで維持する。既存の設定は throw するようになるため破壊的変更であり、changeset と移行メッセージが必要。
 
 外部の利用者として、Bun 製フレームワーク [mochi](https://github.com/khromov/mochi) が `svelteShaker` と
 `svelte-shaker/node` を直接使っている。`CapturedGraph` は bundler に依存しない形なので、Bun のグラフから組み立てて
@@ -197,7 +229,7 @@ fallback と playground（現在 TS エンジンをブラウザで実行）の�
 （[#1557](https://github.com/sveltejs/eslint-plugin-svelte/pull/1557)）は一度 close されており、公開済みルールとの互換は
 考えなくてよい。
 
-**方針**：lint は自分でグラフを作らず、予行が残した グラフのファイル（置き場所は `cacheDir/svelte-shaker`。現在は読み込み後に消しており、残すのは手順 4） を読む。shake と
+**方針**：lint は自分でグラフを作らず、予行が残した グラフのファイル（置き場所は `cacheDir/svelte-shaker`。現在は読み込み後に消しており、残すのは手順 7） を読む。shake と
 lint が同じ事実を見るので、判定が食い違わない。
 
 ```
@@ -255,17 +287,21 @@ Kit 2 アプリの記録でも、アプリ内の未使用 prop だけを正し�
 
 ## 9. 移行手順
 
-各段階で既存テストを通し、単独で出荷できる状態を保つ。
+各段階で既存テストを通す。4〜6 を除き、単独で出荷できる状態を保つ。
 
 1. **穴の固定**：§2 のケースをテストとして追加する。**実装済み**。
 2. **Capture と Verify**：JS Shell を差し替え、記録したグラフを**現エンジン**へ渡す。穴はここで塞がる。
-   **実装済み**。Kit 2 / 3 の実アプリでは手元で確認した。CI への追加は未着手。
-3. **`link` の Rust 化**：barrel 追跡と escape 判定を移し、`CapturedGraph` を受ける API にする。
-4. **lint**：`svelte-shaker capture` と `svelte-shaker/lint` を追加し、`svelte-shaker/node` を廃止する。
-5. **TS エンジンの削除**：WASM fallback を用意し、C のテストを移し、旧オプションを廃止する。
-6. **型付き AST 化と高速化**：`Value` をやめる。出力は byte 一致で検証する。
+   **実装済み**。Kit 2 / 3 の実アプリでは手元で確認した。CI では Kit 2 をビルドする。
+3. **rsvelte のスタックあふれの修正**：rsvelte 側で直し、深い入れ子の入力をこちらのテストにも加える（§5.1）。
+4. **native の rsvelte 移行**：使われていない API を削除し、`ShakeSession` の `parse` と `own_size` を差し替える。
+   golden fixture は byte 一致、特殊化の判定が変わる fixture は 1 件ずつ理由を確認する。**単独では公開しない**。
+5. **`link` の Rust 化**：barrel 追跡と escape 判定を移し、`CapturedGraph` を受ける API にする。
+6. **TS エンジンの削除**：同じ crate の WASM 版を fallback と playground に使い、C のテストを移し、旧オプションと
+   `@rsvelte/compiler` への依存を廃止する。**4〜6 をまとめて公開する**。
+7. **lint**：`svelte-shaker capture` と `svelte-shaker/lint` を追加し、`svelte-shaker/node` を廃止する。
+8. **型付き AST 化と高速化**：`Value` をやめる。出力は byte 一致で検証する。
 
-健全性の問題は 2 で解決し、lint（4）や Rust への一本化（3・5・6）を待たずに出荷できる。
+健全性の問題は 2 で解決し、Rust への一本化（3〜6）や lint（7）を待たずに出荷できる。
 
 ## 10. 費用とリスク
 
