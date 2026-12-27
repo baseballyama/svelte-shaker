@@ -87,7 +87,11 @@
       <h2>Button.svelte</h2>
       <div class="code">
         {#each current.button as line, i (line.key)}
-          <div class="line {line.kind}" style:--i={i} aria-hidden={line.kind === (shaken ? 'gone' : 'new')}>
+          <div
+            class="line {line.kind}"
+            style:--i={i}
+            aria-hidden={line.kind === (shaken ? 'gone' : 'new')}
+          >
             <span>{line.text || ' '}</span>
           </div>
         {/each}

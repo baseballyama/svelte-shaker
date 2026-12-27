@@ -31,9 +31,7 @@
 <section class="col">
   <div class="col-head">
     <h3>After</h3>
-    <span class="legend"
-      ><i class="sw del"></i>Removed <i class="sw add"></i>Added</span
-    >
+    <span class="legend"><i class="sw del"></i>Removed <i class="sw add"></i>Added</span>
   </div>
   <div class="out">
     {#if result?.error}
@@ -42,19 +40,15 @@
       {#each diffs as fd (fd.name)}
         <div class="file" class:dim={!fd.changed && !fd.dropped}>
           <div class="file-name">
-            {#if fd.dropped}<s>{fd.name}</s><span class="droptag"
-                >not in the bundle</span
-              >{:else}{fd.name}{#if !fd.changed}<span class="nochange">unchanged</span
-                >{/if}{/if}
+            {#if fd.dropped}<s>{fd.name}</s><span class="droptag">
+                not in the bundle
+              </span>{:else}{fd.name}{#if !fd.changed}<span class="nochange">
+                  unchanged
+                </span>{/if}{/if}
           </div>
           {#if !fd.dropped}
             <pre class="diff">{#each fd.lines as ln}<span class="ln {ln.kind}"
-                  ><span class="gut"
-                    >{ln.kind === 'del'
-                      ? '−'
-                      : ln.kind === 'add'
-                        ? '+'
-                        : ' '}</span
+                  ><span class="gut">{ln.kind === 'del' ? '−' : ln.kind === 'add' ? '+' : ' '}</span
                   >{ln.text}
 </span>{/each}</pre>
           {/if}

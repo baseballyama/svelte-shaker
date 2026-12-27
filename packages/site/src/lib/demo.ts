@@ -1,5 +1,13 @@
 import { diffLines } from './diff';
-import { BASE_USE, IMPORT, SPINNER, USES, stateKey, type DemoLine, type DemoState } from './demo-content';
+import {
+  BASE_USE,
+  IMPORT,
+  SPINNER,
+  USES,
+  stateKey,
+  type DemoLine,
+  type DemoState,
+} from './demo-content';
 import { shake, type Files } from './engine';
 
 const BUTTON = `<script>

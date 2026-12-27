@@ -10,9 +10,7 @@
   // no binding for `storageKeyProp`, which throws ReferenceError during SSR.
   import { storageKey } from './aliased-constants.ts';
 
-  let {
-    storageKey: storageKeyProp = 'aliased-default',
-  }: { storageKey?: string } = $props();
+  let { storageKey: storageKeyProp = 'aliased-default' }: { storageKey?: string } = $props();
 
   // Synchronous mutation that runs at component instantiation time in SSR —
   // exactly the pattern from mode-watcher that surfaces the ReferenceError.

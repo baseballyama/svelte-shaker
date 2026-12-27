@@ -4,8 +4,7 @@
   // signature, the `variant === 'warning'` branch below is dead and gets
   // removed, and `.badge-warning-flag` (only reachable from that branch)
   // is pruned from <style>.
-  let { label, variant = 'info' }: { label: string; variant?: 'info' | 'warning' } =
-    $props();
+  let { label, variant = 'info' }: { label: string; variant?: 'info' | 'warning' } = $props();
 </script>
 
 <span class="badge">
