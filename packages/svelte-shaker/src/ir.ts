@@ -140,8 +140,8 @@ export interface ComponentPlan {
    * `constFold` — the prop is still genuinely used/dynamic, so it is NOT
    * substituted and NOT dropped from the `$props()` signature.  Singletons stay
    * in `constFold`, except a constant read through a position no literal can be
-   * substituted into (`$name`, `<name/>`, `use:name`, …), which is kept here as a
-   * one-element set.  These two maps are disjoint.
+   * substituted into (`$name`, `<name/>`, `use:name`, …), or one whose drop would
+   * let a call site pass it into `...rest`, which is kept here as a one-element set.  These two maps are disjoint.
    */
   narrow: Map<string, Literal[]>;
   /**

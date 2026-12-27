@@ -233,7 +233,8 @@ value-set narrowing で削った後、`<Button variant="primary">` の**呼び�
 >   （`afterLastSpread` かつ非 `dynamic`、§4.1 の部分 bail と同条件）。bail 済みコンポーネント
 >   （escape/barrel/accessors）・shadow される prop・`{@debug}` prop・constant fold で既に畳んだ prop・
 >   識別子を経ずに暗黙に読まれる prop（`$store`・`<Name/>`/`<name.X/>`・`use:`/`transition:`/`animate:`）は
->   特殊化しない。residual は **unused-prop fold / constant fold / value-set narrowing と同一の監査済み
+>   特殊化しない。`<script module>` に import / 再 export / 型以外の文を持つ子も、複製ごとに状態が分かれるので
+>   特殊化しない。`...rest` を持つ子は、frozen prop を宣言に残したまま分岐だけを畳む。residual は **unused-prop fold / constant fold / value-set narrowing と同一の監査済み
 >   ボディパイプライン**（`shakeBody`）で生成し、monomorphization は fold 環境を増やすだけ。
 > - **絶対に肥大しない（net-win ゲート）**：上記 1–4 の all-sites-or-nothing ＋ 測定ベース `Σ_spec < Σ_base`
 >   判定。`Σ_spec` の到達性は「C の全入辺を全 variant に展開」する**健全な上界**なので、迷えば**特殊化を見送る**
@@ -248,7 +249,8 @@ value-set narrowing で削った後、`<Button variant="primary">` の**呼び�
 > - **配線（Vite Shell）**：variant は **元の子ファイルパス + `?shaker_variant=<n>` クエリ**の仮想
 >   リクエストとして公開する（相対 import が無特殊化の子と同一に解決される）。Shell の `resolveId`/`load`
 >   が residual を供給し、所有側ソースの該当 `<Child …>` を variant import へ張り替え、frozen 属性のみ除去
->   （`{...spread}` 等は保持）。差分 SSR で「発生する値について観測等価」をテストで保証
+>   （`{...spread}` 等は保持）。variant の import は元の子の import の直後に置き、モジュールとスタイルシートの順序を保つ。
+>   その import を特定できない（`<ns.Child/>` など）か、サイトが畳んだアームの中にあるなら、その子は特殊化しない。差分 SSR で「発生する値について観測等価」をテストで保証
 >   （`tests/mono.test.ts`：相関条件で Heavy をモジュールごと消す + 純減ゲートが素のインライン variant を
 >   却下する + monomorphization OFF byte 一致 + 差分 SSR 等価 + dedup + all-sites cap + bail + e2e で
 >   monomorphization バンドル ≤ value-set narrowing）。
@@ -275,9 +277,19 @@ value-set narrowing で削った後、`<Button variant="primary">` の**呼び�
 | **コールサイトの非 prop 属性** `<Comp --accent="red" my:directive />`                          | その属性のみ                 | prop ではないので reverse 除去の対象外。`--*` は `$.css_props` が `<svelte-css-wrapper>` 要素を描画する**マークアップ**、未知 namespace の `ns:x` はパーサが Directive 化しない生の属性（既知 prefix のみ Directive 化）でプリプロセッサ向けマーカー。コンポーネント自体は通常どおり shake する（escape ではない） |
 | **`<svelte:options accessors />` / `customElement`**                                           | コンポーネント全体           | props が公開 getter/setter・要素属性になり外部設定され得る → **完全 bail**                                                                                         |
 | **escape**（`<svelte:component this={X}>` / コンポーネントを値として代入・関数渡し・配列格納） | コンポーネント全体           | 漏れた先の使われ方を追うのはポイント解析が必要で割に合わない → **完全 bail**（簡易 escape 解析で検知）                                                             |
+| **DOM を直接触るコード**（`<style>` を持つコンポーネントが `classList` / `className` / `setAttribute` / `removeAttribute` / `toggleAttribute` / `dataset` を読む） | コンポーネント全体 | 属性を静的に畳むと、Svelte 自身の CSS 刈り込みが「一致しない」と判断してしまう → **完全 bail** |
+| **owner が同名を別に束縛するタグ**（`{#each list as Widget}<Widget/>`） | 子コンポーネント全体 | スコープを追わないので、そのタグが別物の可能性を否定できない → 子を **完全 bail** |
 
 - **副作用の保存**（横断原則）：値が未使用でも観測可能な副作用（`$effect` / 純粋性不明な関数呼び出し）
   を持つコードは削らない。純粋かつ未使用と証明できた場合のみ除去。
+- **明示的な `undefined`**：分割代入は `undefined` に対しても既定値を使う。よって `prop={undefined}`（forward した値や
+  spread の中の `undefined` も同じ）は「渡さない」と同じく既定値を値集合に加え、既定値がリテラルでなければ
+  dynamic とする。`null` は既定値を起動しない。
+- **束縛・書き込み・公開**：prop 名がどこかで束縛し直される（分割代入、class / 関数式の名前、`catch`、テンプレート式や
+  `{const …}` の中を含む）、書き込まれる（`bind:x={v!}`、`for (v of …)` を含む）、または `export { prop }` される場合、
+  その prop は畳まない。スコープは追わず、名前の一致だけで保守的に判定する。
+- **`...rest` への漏れ**：畳んだ prop を `$props()` から落とすと、その値をまだ渡しているサイト（spread、書き換えられない
+  位置の属性）の値が `...rest` に流れ込む。そのようなサイトがあれば、宣言は残して分岐だけを畳む。
 - 補足：Svelte5 専用方針（§12-1）のため `$$props` / `$$restProps`（Svelte4）は対象外。
   Svelte5 の rest は上表「コンポーネント側が rest を読む」で扱う。
 
@@ -503,6 +515,21 @@ emit：スリム化した Svelte ソース + sourcemap
 そこで transform は、スペースが失われる継ぎ目だけを `{" "}`（ExpressionTag は端でも
 トリムされない）で補償し、splice 時はアーム端の空白を剥がす。`<pre>`/`<textarea>`/
 `preserveWhitespace` 配下は何もトリムされないため、素の削除のままがバイト一致で正しい。
+
+**ブロックを残す場合**：常に描画されるアームは `{#if}` を外して展開するが、次の場合は意味が変わるので残す。
+
+- アーム直下に `{@const}` / 宣言タグ / `{#snippet}` がある（スコープが要る）、またはアームに属するローカルな
+  `transition:` / `in:` / `out:` がある（再生の時機がブロックに依存する）→ `{#if true}…{/if}`。
+- アームが中身を間接的に描画する（コンポーネント、`{@render}`、`<slot>`）。その中身は別の場所や別ファイルにあり、
+  ローカル transition を持ち得る → 同じく `{#if true}…{/if}`。どこで描画されるかは追わず、プログラム全体で判定する：
+  ローカル transition がどこにも無く、グラフ上の `.svelte` に解決できないタグも無ければ、従来どおり展開する。
+  アームの中の `<svelte:component>` は、この判定によらず常に残す。
+  既知の限界：コンパイル済み JS のコンポーネントを、子コンポーネントの中の `<svelte:component>` だけが描画する場合、
+  そのローカル transition は見えない。
+- チェーンがコンポーネントの中身として直接置かれ、消すと暗黙の `children` ごと無くなり得る → `{#if false}{/if}`。
+
+**CSS**：クラスの供給元がマークアップだけだと言えるときにのみルールを消す。`use:` / `{@attach}` が生きた要素に
+あれば、クラス集合は非有界とみなす。
 
 **実装手段の選択**：
 

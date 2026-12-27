@@ -7,7 +7,7 @@
 /// **UTF-16 code units** (JS string indices, what the Svelte AST and magic-string
 /// use), so editing is correct for non-ASCII source — not just ASCII. Only the ops
 /// the always-on-folds transform needs are provided (remove / overwrite); inserts
-/// (appendLeft/prepend) are monomorphization-only.
+/// (appendLeft) are monomorphization-only.
 pub struct MagicEdit {
     source: Vec<u16>,
     /// `(start, end, replacement)`; `remove` is `overwrite` with an empty string.
@@ -16,8 +16,6 @@ pub struct MagicEdit {
     /// original unit at `index` (left of the chunk starting there), in call order.
     /// Used by monomorphization's call-site rewrite to inject variant imports.
     inserts: Vec<(usize, Vec<u16>)>,
-    /// `prepend` content, prepended to the very front (last call is outermost).
-    prepend_buf: Vec<u16>,
 }
 
 impl MagicEdit {
@@ -26,7 +24,6 @@ impl MagicEdit {
             source: source.encode_utf16().collect(),
             edits: Vec::new(),
             inserts: Vec::new(),
-            prepend_buf: Vec::new(),
         }
     }
 
@@ -42,14 +39,6 @@ impl MagicEdit {
     /// `appendLeft`).  Repeated calls at the same index keep call order.
     pub fn append_left(&mut self, index: usize, content: &str) {
         self.inserts.push((index, content.encode_utf16().collect()));
-    }
-
-    /// Prepend `content` to the very front (magic-string `prepend`); the last call
-    /// ends up outermost.
-    pub fn prepend(&mut self, content: &str) {
-        let mut buf: Vec<u16> = content.encode_utf16().collect();
-        buf.extend_from_slice(&self.prepend_buf);
-        self.prepend_buf = buf;
     }
 
     /// Source length in UTF-16 code units (for end-of-source fallbacks).
@@ -130,7 +119,6 @@ impl MagicEdit {
         inserts.sort_by_key(|e| e.0);
 
         let mut out: Vec<u16> = Vec::with_capacity(self.source.len());
-        out.extend_from_slice(&self.prepend_buf);
         let mut cursor = 0usize;
         let mut si = 0usize;
         let mut ii = 0usize;
@@ -207,14 +195,6 @@ mod tests {
         let mut s = MagicEdit::new("abcdef");
         s.append_left(3, "XY"); // before 'd'
         assert_eq!(s.render(), "abcXYdef");
-    }
-
-    #[test]
-    fn prepend_goes_to_front_and_composes_with_edits() {
-        let mut s = MagicEdit::new("abcdef");
-        s.prepend("<<");
-        s.overwrite(0, 1, "A"); // 'a' -> 'A'
-        assert_eq!(s.render(), "<<Abcdef");
     }
 
     #[test]

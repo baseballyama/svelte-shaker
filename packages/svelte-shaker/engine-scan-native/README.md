@@ -102,7 +102,7 @@ Prerequisites for the tokenless publish:
 
 This package is not a pnpm workspace package, so changesets never bumps it: its
 version is maintained by hand, in lockstep with the engine API generation. Its
-**minor version is `engine_api_version()`** (0.3.x speaks API 3, 0.4.x speaks API 4),
+**minor version is `engine_api_version()`** (0.4.x speaks API 4, 0.5.x speaks API 5),
 and the wrapper's `optionalDependencies` range (`~0.N.0` in
 `packages/svelte-shaker/package.json`) targets that minor.
 `tests/native-version-lockstep.test.ts` fails if the API is bumped without both. Publish

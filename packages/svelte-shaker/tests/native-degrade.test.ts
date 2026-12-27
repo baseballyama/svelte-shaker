@@ -42,10 +42,10 @@ describe('native addon compatibility guard (hasSessionApi)', () => {
     expect(hasSessionApi({ ShakeSession: Session as never, engineApiVersion: () => 99 })).toBe(
       false,
     );
-    expect(hasSessionApi({ ShakeSession: Session as never, engineApiVersion: () => 3 })).toBe(
+    expect(hasSessionApi({ ShakeSession: Session as never, engineApiVersion: () => 4 })).toBe(
       false,
     );
-    expect(hasSessionApi({ ShakeSession: Session as never, engineApiVersion: () => 4 })).toBe(true);
+    expect(hasSessionApi({ ShakeSession: Session as never, engineApiVersion: () => 5 })).toBe(true);
   });
 });
 
@@ -58,7 +58,7 @@ vi.mock('../src/native-engine', async (importOriginal) => {
   return {
     ...orig,
     // A loadable-looking native engine, so the plugin enters the native branch...
-    tryLoadNativeEngine: () => ({ ShakeSession: class {}, engineApiVersion: () => 4 }),
+    tryLoadNativeEngine: () => ({ ShakeSession: class {}, engineApiVersion: () => 5 }),
     // ...whose whole-program shake then throws, exercising the plugin's catch/degrade.
     shakeInputNative: () => {
       throw new Error('simulated native crash');

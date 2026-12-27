@@ -6,7 +6,7 @@ use hashbrown::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::eval::{evaluate, Env, Literal};
-use crate::props::{count_props_calls, PropsInfo};
+use crate::props::{count_props_calls, is_props_pattern, PropsInfo};
 
 /// Imported components LEAKED as a value bail reason (analyze.ts §4.1).
 pub(crate) const ESCAPE_REASON: &str = "escapes as value (e.g. <svelte:component this={X}>)";
@@ -22,240 +22,217 @@ pub(crate) const REVERT_REASON: &str = "reverted: transform emitted unparseable 
 /// agree.
 pub(crate) const MODULE_ESCAPE_REASON: &str = "has a consumer outside the analyzed .svelte graph";
 
-/// Names bound OUTSIDE the `$props()` pattern (a same-named prop is a different
-/// entity there, so it must never be folded), names used as `{@debug}`
-/// arguments, and names the component WRITES TO (reassign / `++` / destructure
-/// assign / `bind:`). Mirrors `collectTemplateBindings` in analyze.ts. The
-/// `$props()` destructuring binds via an `ObjectPattern`, never an
-/// `Identifier`/function param, so it is naturally excluded by the branches below.
-#[cfg(test)]
-pub(crate) fn template_bindings(ast: &Value) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut shadowed = Vec::new();
-    let mut debug = Vec::new();
-    let mut written = Vec::new();
+/// Bail reason of a component whose `<style>` sits next to DOM code (analyze.ts
+/// `DOM_STYLE_REASON`).
+pub(crate) const DOM_STYLE_REASON: &str = "has a <style> and a script that changes classes or attributes";
 
-    // Instance-script `let` / `function` declarations and function parameters.
-    walk(get(ast, "instance"), &mut |node| {
-        match type_of(node) {
-            Some("VariableDeclarator") | Some("FunctionDeclaration") => {
-                let id = get(node, "id");
-                if str_eq(id, "type", "Identifier") {
-                    if let Some(n) = id.get("name").and_then(Value::as_str) {
-                        push_unique(&mut shadowed, n);
-                    }
-                }
-            }
-            _ => {}
-        }
-        if matches!(
-            type_of(node),
-            Some("FunctionDeclaration") | Some("FunctionExpression") | Some("ArrowFunctionExpression")
-        ) {
-            for param in arr(node, "params") {
-                add_pattern_names(param, &mut shadowed);
-            }
-        }
-        collect_written(node, &mut written);
-    });
+/// Bail reason of a component whose tag may denote another one (analyze.ts
+/// `REBOUND_TAG_REASON`).
+pub(crate) const REBOUND_TAG_REASON: &str = "is rendered under a name its owner binds again";
 
-    // Template-scope binders + `{@debug}` arguments + template writes (`bind:`,
-    // event-handler assignments/updates).
-    walk(get(ast, "fragment"), &mut |node| {
-        collect_written(node, &mut written);
-        match type_of(node) {
-        Some("EachBlock") => {
-            add_pattern_names(get(node, "context"), &mut shadowed);
-            if let Some(i) = node.get("index").and_then(Value::as_str) {
-                push_unique(&mut shadowed, i);
-            }
-        }
-        Some("SnippetBlock") => {
-            let expr = get(node, "expression");
-            if str_eq(expr, "type", "Identifier") {
-                if let Some(n) = expr.get("name").and_then(Value::as_str) {
-                    push_unique(&mut shadowed, n);
-                }
-            }
-            for p in arr(node, "parameters") {
-                add_pattern_names(p, &mut shadowed);
-            }
-        }
-        Some("AwaitBlock") => {
-            add_pattern_names(get(node, "value"), &mut shadowed);
-            add_pattern_names(get(node, "error"), &mut shadowed);
-        }
-        Some("LetDirective") => {
-            if let Some(n) = node.get("name").and_then(Value::as_str) {
-                push_unique(&mut shadowed, n);
-            }
-        }
-        Some("ConstTag") => {
-            for d in arr(get(node, "declaration"), "declarations") {
-                add_pattern_names(get(d, "id"), &mut shadowed);
-            }
-        }
-        Some("DebugTag") => {
-            for ident in arr(node, "identifiers") {
-                if str_eq(ident, "type", "Identifier") {
-                    if let Some(n) = ident.get("name").and_then(Value::as_str) {
-                        push_unique(&mut debug, n);
-                    }
-                }
-            }
-        }
-        _ => {}
-        }
-    });
-
-    (shadowed, debug, written)
+/// The names [`template_bindings_ir`] collects, in the order it returns them.
+#[derive(Default)]
+struct Bindings {
+    shadowed: Vec<String>,
+    pinned: Vec<String>,
+    written: Vec<String>,
 }
 
-/// IR-consuming `template_bindings`. The instance-script pass stays a
-/// Value walk (JS analysis is out of the IR's scope). The TEMPLATE pass walks the
-/// typed IR for the template binders / `{@debug}`, and delegates every embedded
-/// expression Value to the same `collect_written` / `add_pattern_names`, so writes
-/// and binders inside embedded JS (event handlers, `{expr}`, tests) are still found
-/// (the fallback invariant). `bind:` and `let:` are reproduced explicitly since the
-/// IR carries them as typed attributes, not as walked nodes. Pinned byte-for-byte to
-/// `template_bindings` by the shake corpus.
+impl Bindings {
+    fn visit(&mut self, node: &Value) {
+        // The `$props()` pattern is the one declaration left out: its names are the props.
+        if type_of(node) != Some("VariableDeclarator") || !is_props_pattern(node) {
+            add_bound_names(node, &mut self.shadowed);
+        }
+        add_written_names(node, &mut self.written);
+        add_pinned_names(node, &mut self.pinned);
+    }
+
+    fn into_tuple(self) -> (Vec<String>, Vec<String>, Vec<String>) {
+        (self.shadowed, self.pinned, self.written)
+    }
+}
+
+/// Over the instance script and the template: names bound OUTSIDE the `$props()` pattern
+/// (a same-named prop is a different entity there, so it must never be folded), names
+/// read where only an identifier may stand, and names the component WRITES TO. Scopes
+/// are not modelled: a name bound ANYWHERE is treated as rebound everywhere, which only
+/// costs a fold. Mirrors `collectBindings` in model.ts.
+#[cfg(test)]
+pub(crate) fn template_bindings(ast: &Value) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut names = Bindings::default();
+    walk(get(ast, "instance"), &mut |node| names.visit(node));
+    walk(get(ast, "fragment"), &mut |node| names.visit(node));
+    names.into_tuple()
+}
+
+/// IR-consuming `template_bindings`. The instance-script pass stays a Value walk (JS
+/// analysis is out of the IR's scope). The TEMPLATE pass walks the typed IR for the
+/// template binders / `{@debug}`, and delegates every embedded expression Value to the
+/// same per-node visitor, so whatever embedded JS (event handlers, `{expr}`, tests,
+/// declaration tags) binds or writes is still found (the fallback invariant). `bind:` is
+/// reproduced explicitly since the IR carries it as a typed attribute, not as a walked
+/// node. Pinned byte-for-byte to `template_bindings` by the shake corpus.
 pub(crate) fn template_bindings_ir(ast: &Value, root: &crate::ir::Root) -> (Vec<String>, Vec<String>, Vec<String>) {
     use crate::ir;
-    let mut shadowed = Vec::new();
-    let mut debug = Vec::new();
-    let mut written = Vec::new();
+    let mut names = Bindings::default();
+    walk(get(ast, "instance"), &mut |node| names.visit(node));
 
-    // Instance script — identical to `template_bindings`.
-    walk(get(ast, "instance"), &mut |node| {
-        if matches!(type_of(node), Some("VariableDeclarator") | Some("FunctionDeclaration")) {
-            let id = get(node, "id");
-            if str_eq(id, "type", "Identifier") {
-                if let Some(n) = id.get("name").and_then(Value::as_str) {
-                    push_unique(&mut shadowed, n);
-                }
-            }
-        }
-        if matches!(
-            type_of(node),
-            Some("FunctionDeclaration") | Some("FunctionExpression") | Some("ArrowFunctionExpression")
-        ) {
-            for param in arr(node, "params") {
-                add_pattern_names(param, &mut shadowed);
-            }
-        }
-        collect_written(node, &mut written);
-    });
-
-    // Template — typed IR walk + Value delegation for embedded JS.
     ir::walk(&root.fragment, &mut |node| {
         match node {
             ir::Node::EachBlock(b) => {
                 if let Some(ctx) = &b.context {
-                    add_pattern_names(ctx, &mut shadowed);
+                    add_pattern_names(ctx, &mut names.shadowed);
                 }
                 if let Some(i) = &b.index {
-                    push_unique(&mut shadowed, i);
+                    push_unique(&mut names.shadowed, i);
                 }
             }
             ir::Node::SnippetBlock(b) => {
-                if str_eq(&b.expression, "type", "Identifier") {
-                    if let Some(n) = b.expression.get("name").and_then(Value::as_str) {
-                        push_unique(&mut shadowed, n);
-                    }
-                }
+                add_pattern_names(&b.expression, &mut names.shadowed);
                 for p in &b.parameters {
-                    add_pattern_names(p, &mut shadowed);
+                    add_pattern_names(p, &mut names.shadowed);
                 }
             }
             ir::Node::AwaitBlock(b) => {
-                if let Some(v) = &b.value {
-                    add_pattern_names(v, &mut shadowed);
-                }
-                if let Some(e) = &b.error {
-                    add_pattern_names(e, &mut shadowed);
-                }
-            }
-            ir::Node::ConstTag(e) => {
-                for d in arr(&e.expr, "declarations") {
-                    add_pattern_names(get(d, "id"), &mut shadowed);
+                for pattern in [&b.value, &b.error].into_iter().flatten() {
+                    add_pattern_names(pattern, &mut names.shadowed);
                 }
             }
             ir::Node::DebugTag(idents) => {
                 for ident in idents {
-                    if str_eq(ident, "type", "Identifier") {
-                        if let Some(n) = ident.get("name").and_then(Value::as_str) {
-                            push_unique(&mut debug, n);
-                        }
-                    }
+                    add_pattern_names(ident, &mut names.pinned);
                 }
             }
             _ => {}
         }
         for attr in node.attributes() {
-            match attr {
-                // `bind:name={ident}` two-way binds a write (collect_written's
-                // BindDirective case); the IR carries it as a typed attribute.
-                ir::Attribute::Bind(a) => {
-                    if str_eq(&a.value, "type", "Identifier") {
-                        if let Some(n) = a.value.get("name").and_then(Value::as_str) {
-                            push_unique(&mut written, n);
-                        }
-                    }
-                    walk(&a.value, &mut |x| collect_written(x, &mut written));
-                }
-                // `let:name` binds a template-scope name; also delegate for handler writes.
-                ir::Attribute::Other(o) => {
-                    if str_eq(&o.node, "type", "LetDirective") {
-                        if let Some(n) = o.node.get("name").and_then(Value::as_str) {
-                            push_unique(&mut shadowed, n);
-                        }
-                    }
-                    walk(&o.node, &mut |x| collect_written(x, &mut written));
-                }
-                _ => {
-                    if let Some(v) = attr.value() {
-                        walk(v, &mut |x| collect_written(x, &mut written));
-                    }
-                }
+            if let ir::Attribute::Bind(a) = attr {
+                add_pattern_names(&a.value, &mut names.written);
+            }
+            if let Some(v) = attr.value() {
+                walk(v, &mut |x| names.visit(x));
             }
         }
         for expr in node.embedded_exprs() {
-            walk(expr, &mut |x| collect_written(x, &mut written));
+            walk(expr, &mut |x| names.visit(x));
         }
     });
 
-    (shadowed, debug, written)
+    names.into_tuple()
 }
 
-/// Add the names an assignment / update expression or `bind:` directive WRITES to
-/// `out`: a bare-identifier target (`p = …`, `p++`), a destructuring assignment
-/// (`({ p } = obj)`), or a two-way `bind:value={p}` / `bind:this={p}`. A
-/// MemberExpression target (`o.x = …`) is an object mutation, not a scalar-prop
-/// rebind, so `add_pattern_names` ignores it. Mirrors `collectWrittenNames` +
-/// the `BindDirective` case in analyze.ts.
-fn collect_written(node: &Value, out: &mut Vec<String>) {
+/// Add the names `node` itself binds to `out`; the declarations nested in it are nodes of
+/// their own (`{@const}` and `{const}` hold a `VariableDeclaration`). Mirrors
+/// `addBoundNames` in model.ts.
+fn add_bound_names(node: &Value, out: &mut Vec<String>) {
     match type_of(node) {
-        Some("AssignmentExpression") => add_pattern_names(get(node, "left"), out),
-        Some("UpdateExpression") => {
-            // `x!++` keeps the `!` as a `TSNonNullExpression` around the target
-            // (only a bare `x = …` LHS is normalized away), so read through it or
-            // the write goes uncounted and the name is wrongly admitted as a const.
-            let arg = unwrap_ts_assertions(get(node, "argument"));
-            if str_eq(arg, "type", "Identifier") {
-                if let Some(n) = arg.get("name").and_then(Value::as_str) {
-                    push_unique(out, n);
-                }
+        Some("VariableDeclarator" | "ClassDeclaration" | "ClassExpression") => {
+            add_pattern_names(get(node, "id"), out);
+        }
+        Some(
+            "FunctionDeclaration"
+            | "FunctionExpression"
+            | "ArrowFunctionExpression"
+            | "TSDeclareFunction"
+            | "TSDeclareMethod",
+        ) => {
+            add_pattern_names(get(node, "id"), out);
+            for param in arr(node, "params") {
+                add_pattern_names(param, out);
             }
         }
-        Some("BindDirective") => {
-            let expr = get(node, "expression");
-            if str_eq(expr, "type", "Identifier") {
-                if let Some(n) = expr.get("name").and_then(Value::as_str) {
-                    push_unique(out, n);
-                }
+        Some("CatchClause") => add_pattern_names(get(node, "param"), out),
+        Some("EachBlock") => {
+            add_pattern_names(get(node, "context"), out);
+            if let Some(i) = node.get("index").and_then(Value::as_str) {
+                push_unique(out, i);
+            }
+        }
+        Some("SnippetBlock") => {
+            add_pattern_names(get(node, "expression"), out);
+            for param in arr(node, "parameters") {
+                add_pattern_names(param, out);
+            }
+        }
+        Some("AwaitBlock") => {
+            add_pattern_names(get(node, "value"), out);
+            add_pattern_names(get(node, "error"), out);
+        }
+        Some("LetDirective") => {
+            // `let:foo` binds `foo`; `let:foo={pattern}` binds the pattern's names instead.
+            let pattern = get(node, "expression");
+            if !pattern.is_null() {
+                add_pattern_names(pattern, out);
+            } else if let Some(n) = node.get("name").and_then(Value::as_str) {
+                push_unique(out, n);
             }
         }
         _ => {}
     }
+}
+
+/// Add the names `node` reads where only a bare identifier may stand to `out`. Mirrors
+/// `addPinnedNames` in model.ts.
+fn add_pinned_names(node: &Value, out: &mut Vec<String>) {
+    match type_of(node) {
+        Some("DebugTag") => {
+            for ident in arr(node, "identifiers") {
+                add_pattern_names(ident, out);
+            }
+        }
+        Some("ExportSpecifier") => add_pattern_names(get(node, "local"), out),
+        _ => {}
+    }
+}
+
+/// Add the names `node` WRITES to `out`: an assignment or update, a `bind:`, or the head
+/// of a `for (p of …)` that declares nothing. A MemberExpression target (`o.x = …`,
+/// `bind:value={o.x}`) is an object mutation, not a scalar-prop rebind, so
+/// `add_pattern_names` ignores it. Mirrors `addWrittenNames` in model.ts.
+fn add_written_names(node: &Value, out: &mut Vec<String>) {
+    match type_of(node) {
+        // A `VariableDeclaration` loop head is no pattern: its declarators bind, not write.
+        Some("AssignmentExpression" | "ForOfStatement" | "ForInStatement") => {
+            add_pattern_names(get(node, "left"), out);
+        }
+        Some("UpdateExpression") => add_pattern_names(get(node, "argument"), out),
+        Some("BindDirective") => add_pattern_names(get(node, "expression"), out),
+        _ => {}
+    }
+}
+
+/// Is this a member through which code reaches the attributes and classes of a DOM node?
+fn is_dom_edit(name: &str) -> bool {
+    matches!(
+        name,
+        "classList" | "className" | "setAttribute" | "removeAttribute" | "toggleAttribute" | "dataset"
+    )
+}
+
+/// Whether any code of the component reads an [`is_dom_edit`] member, off any object:
+/// nothing here knows which values are DOM nodes. The `$props()` pattern is left out:
+/// `let { className } = $props()` names a prop. Mirrors `editsDom` in model.ts.
+pub(crate) fn edits_dom(ast: &Value, props_pattern: Option<&Value>) -> bool {
+    let is_edit = |key: &Value, computed: bool| {
+        let name = if computed { None } else { key.get("name").and_then(Value::as_str) };
+        name.or_else(|| key.get("value").and_then(Value::as_str)).is_some_and(is_dom_edit)
+    };
+    let mut found = false;
+    for root in [get(ast, "module"), get(ast, "instance"), get(ast, "fragment")] {
+        walk(root, &mut |node| {
+            found |= match type_of(node) {
+                Some("MemberExpression") => is_edit(get(node, "property"), bool_field(node, "computed")),
+                Some("ObjectPattern") if !props_pattern.is_some_and(|p| same_node(p, node)) => {
+                    arr(node, "properties").iter().any(|p| {
+                        type_of(p) == Some("Property") && is_edit(get(p, "key"), bool_field(p, "computed"))
+                    })
+                }
+                _ => false,
+            };
+        });
+    }
+    found
 }
 
 /// Owner-local, provably-constant primitive bindings, keyed by the LOCAL name a
@@ -288,8 +265,10 @@ pub(crate) fn compute_script_const_env(
 
     // `written` (template_bindings) scans the instance script and the template but
     // NOT the module script, so close that gap before admitting a module binding.
+    let mut module_writes = Vec::new();
+    walk(module_content, &mut |node| add_written_names(node, &mut module_writes));
     let mut written_all = written.clone();
-    collect_script_writes(module_content, &mut written_all);
+    written_all.extend(module_writes);
 
     for program in [module_content, instance_content] {
         for stmt in arr(program, "body") {
@@ -363,93 +342,15 @@ fn is_state_rune_call(node: &Value) -> bool {
 }
 
 /// Increment `counts` for every name a binding introduces in `root` (a `<script>`
-/// Program or the template fragment): variable declarators, function ids and
-/// params, and every template binder. A name counted more than once is bound in
-/// more than one place, so it is shadowed at some scope and disqualified from
-/// [`compute_script_const_env`]. Mirrors `countBindingNames`.
+/// Program or the template fragment), by [`add_bound_names`]. A name counted more than
+/// once is bound in more than one place, so it is shadowed at some scope and disqualified
+/// from [`compute_script_const_env`]. Mirrors `countBindingNames`.
 fn count_binding_names(root: &Value, counts: &mut HashMap<String, u32>) {
-    if root.is_null() {
-        return;
-    }
-    // A `try {} catch (e) {}` param is intentionally NOT counted: a call-site
-    // expression only resolves against the TOP-LEVEL script scope, which a
-    // catch-block-scoped name can never enter, so it cannot shadow a fold there.
-    walk(root, &mut |node| match type_of(node) {
-        Some("VariableDeclarator") => bump_pattern(get(node, "id"), counts),
-        Some("FunctionDeclaration") | Some("FunctionExpression") | Some("ArrowFunctionExpression") => {
-            let id = get(node, "id");
-            if str_eq(id, "type", "Identifier") {
-                if let Some(n) = id.get("name").and_then(Value::as_str) {
-                    bump(counts, n);
-                }
-            }
-            for p in arr(node, "params") {
-                bump_pattern(p, counts);
-            }
-        }
-        Some("EachBlock") => {
-            bump_pattern(get(node, "context"), counts);
-            if let Some(i) = node.get("index").and_then(Value::as_str) {
-                bump(counts, i);
-            }
-        }
-        Some("SnippetBlock") => {
-            let expr = get(node, "expression");
-            if str_eq(expr, "type", "Identifier") {
-                if let Some(n) = expr.get("name").and_then(Value::as_str) {
-                    bump(counts, n);
-                }
-            }
-            for p in arr(node, "parameters") {
-                bump_pattern(p, counts);
-            }
-        }
-        Some("AwaitBlock") => {
-            bump_pattern(get(node, "value"), counts);
-            bump_pattern(get(node, "error"), counts);
-        }
-        Some("LetDirective") => {
-            if let Some(n) = node.get("name").and_then(Value::as_str) {
-                bump(counts, n);
-            }
-        }
-        Some("ConstTag") => {
-            for d in arr(get(node, "declaration"), "declarations") {
-                bump_pattern(get(d, "id"), counts);
-            }
-        }
-        _ => {}
-    });
-}
-
-fn bump(counts: &mut HashMap<String, u32>, name: &str) {
-    *counts.entry(name.to_string()).or_insert(0) += 1;
-}
-
-/// Bump `counts` once per name a (possibly destructuring) pattern binds.
-fn bump_pattern(pat: &Value, counts: &mut HashMap<String, u32>) {
-    let mut names = Vec::new();
-    add_pattern_names(pat, &mut names); // dedups within one pattern
-    for n in &names {
-        bump(counts, n);
-    }
-}
-
-/// Add every name a `<script>` Program WRITES (bare-identifier assignment / update
-/// targets, at any nesting) to `out` — the module-script counterpart of the write
-/// collection [`template_bindings`] runs over the instance. Mirrors
-/// `collectScriptWrites`.
-fn collect_script_writes(program: &Value, out: &mut HashSet<String>) {
-    if program.is_null() {
-        return;
-    }
-    walk(program, &mut |node| {
-        if matches!(type_of(node), Some("AssignmentExpression") | Some("UpdateExpression")) {
-            let mut names = Vec::new();
-            collect_written(node, &mut names);
-            for n in names {
-                out.insert(n);
-            }
+    walk(root, &mut |node| {
+        let mut names = Vec::new();
+        add_bound_names(node, &mut names); // dedups within one node
+        for name in names {
+            *counts.entry(name).or_insert(0) += 1;
         }
     });
 }
@@ -462,14 +363,14 @@ fn collect_script_writes(program: &Value, out: &mut HashSet<String>) {
 /// pattern are excluded; default expressions ARE scanned.  Conservative: a prop is
 /// kept when the `$props()` shape is not a clean single-call ObjectPattern, when it
 /// binds a nested pattern (`local` is `None`), or when its local is shadowed /
-/// written / a `{@debug}` argument / read implicitly ([`collect_implicit_reads`]).
+/// written / pinned to an identifier / read implicitly ([`collect_implicit_reads`]).
 /// A `style:NAME` shorthand directive reads `NAME` too; it carries no identifier
 /// node (its `value` is the `true` marker), so the scan matches it by name.
 pub(crate) fn compute_unread_declared(
     ast: &Value,
     props_info: &Option<PropsInfo>,
     shadowed: &HashSet<String>,
-    debug: &HashSet<String>,
+    pinned: &HashSet<String>,
     written: &HashSet<String>,
     implicit_reads: &HashMap<String, Vec<Span>>,
 ) -> HashSet<String> {
@@ -487,7 +388,7 @@ pub(crate) fn compute_unread_declared(
     for decl in &pi.props {
         if let Some(local) = &decl.local {
             if !shadowed.contains(local)
-                && !debug.contains(local)
+                && !pinned.contains(local)
                 && !written.contains(local)
                 && !implicit_reads.contains_key(local)
             {
@@ -620,6 +521,34 @@ pub(crate) fn component_bail(ast: &Value) -> Vec<String> {
         }
     });
     reasons
+}
+
+/// Is this a transition that only plays with the block it belongs to?
+pub(crate) fn is_local_transition(node: &Value) -> bool {
+    type_of(node) == Some("TransitionDirective")
+        && !arr(node, "modifiers").iter().any(|m| m.as_str() == Some("global"))
+}
+
+/// Does this file hold a local transition, or a tag that names no `.svelte` of the graph
+/// for certain, whose component may hold one unseen? `<svelte:component>` is not counted:
+/// what it renders is normally a component of the graph, counted where it is written, and
+/// one use would keep blocks all over the program. Mirrors model.ts `mayRenderTransition`.
+pub(crate) fn may_render_transition(
+    ast: &Value,
+    imports: &HashMap<String, String>,
+    shadowed: &HashSet<String>,
+) -> bool {
+    let mut found = false;
+    walk(get(ast, "fragment"), &mut |node| {
+        found |= match type_of(node) {
+            Some("Component") => {
+                let name = node.get("name").and_then(Value::as_str).unwrap_or_default();
+                !imports.contains_key(name) || shadowed.contains(name.split('.').next().unwrap_or_default())
+            }
+            _ => is_local_transition(node),
+        };
+    });
+    found
 }
 
 /// Every imported local name (svelte or not), from the instance script's import

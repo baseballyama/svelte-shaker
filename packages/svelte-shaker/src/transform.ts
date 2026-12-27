@@ -9,7 +9,7 @@ import MagicString from 'magic-string';
 import { walk, attrSpanWithSpace, attrValueParts, type AnyNode } from './parse.js';
 import type { ComponentId, ComponentPlan, Literal } from './ir.js';
 import { provenConstants, remapToLocalNames } from './analyze.js';
-import type { FileModel } from './model.js';
+import { isLocalTransition, type FileModel } from './model.js';
 import { decideChain, inSpans, type Span } from './dead.js';
 import { collectReverseRemovals, applyReverseRemovals, type ReverseOp } from './reverse.js';
 import { collectUnread } from './unread.js';
@@ -17,6 +17,8 @@ import { evaluate } from './eval.js';
 import { shakeCss } from './css.js';
 import {
   removeChain,
+  isComponent,
+  isImplicitContent,
   isPreserveElement,
   childParentElement,
   hasPreserveWhitespaceOption,
@@ -292,7 +294,7 @@ export function shakeBody(
   // vanished regions may be excluded from the CSS possible-class set (§3): a
   // node inside a re-emitted kept arm still renders, so its class still counts.
   const pruned: Span[] = seedDead ? [...seedDead] : [];
-  foldIfBlocks(model.ast.fragment, localEnv, localSetEnv, code, s, dead, pruned);
+  foldIfBlocks(model, localEnv, localSetEnv, s, dead, pruned);
 
   // (1b) Fold template ternaries `{cond ? a : b}` whose `cond` is a provable
   // constant down to the taken arm.  This runs BEFORE substitution: the taken
@@ -363,18 +365,22 @@ export function shakeBody(
  * or gain a space.
  */
 function foldIfBlocks(
-  fragment: AnyNode,
+  { ast: { fragment }, code, hiddenTransitions }: FileModel,
   env: Map<string, Literal>,
   setEnv: Map<string, Literal[]>,
-  code: string,
   s: MagicString,
   dead: Span[],
   /** Accumulates only the genuinely-removed spans, for CSS pruning (§3). */
   pruned: Span[],
 ): void {
-  walk<{ parent: AnyNode | null; preserve: boolean; element: string | null }>(
+  walk<Omit<ChainContext, 'index'>>(
     fragment,
-    { parent: null, preserve: hasPreserveWhitespaceOption(fragment), element: null },
+    {
+      parent: null,
+      preserve: hasPreserveWhitespaceOption(fragment),
+      element: null,
+      inComponent: false,
+    },
     {
       _(node, { state, next }) {
         if (node.type !== 'IfBlock') {
@@ -385,6 +391,8 @@ function foldIfBlocks(
             parent: node,
             preserve: state.preserve || isPreserveElement(node),
             element: childParentElement(node, state.element),
+            // Set on the component's Fragment, whose children are the direct content.
+            inComponent: node.type === 'Fragment' && isComponent(state.parent),
           });
           return;
         }
@@ -393,18 +401,15 @@ function foldIfBlocks(
         // block already inside a region we removed (a dead arm we descended into).
         if (node.elseif || inSpans(node, dead)) return;
         const decision = decideChain(node, env, setEnv);
-        applyChain(decision, env, code, s, dead, pruned, {
-          parent: state.parent,
+        applyChain(decision, env, code, s, dead, pruned, hiddenTransitions, {
+          ...state,
           // `state.parent` is the Fragment that holds this chain (the walk sets a
           // node as its children's parent), so its `nodes` are the chain's siblings.
           index: state.parent?.nodes?.indexOf(node) ?? -1,
-          preserve: state.preserve,
-          element: state.element,
         });
         // kept head: descend for nested blocks. The `{#if}` is transparent to the
         // content model, so children stay in the same parent element.
-        if (decision.recurse)
-          next({ parent: node, preserve: state.preserve, element: state.element });
+        if (decision.recurse) next({ ...state, parent: node, inComponent: false });
         // otherwise the subtree is gone or re-emitted verbatim — do not recurse.
       },
     },
@@ -421,6 +426,7 @@ function applyChain(
   dead: Span[],
   /** Genuinely-removed spans for CSS pruning (§3). */
   pruned: Span[],
+  hiddenTransitions: boolean,
   ctx: ChainContext,
 ): void {
   // `decision.removed` is the chain's never-rendered region in EVERY outcome: the
@@ -436,17 +442,26 @@ function applyChain(
     // props are about to be dropped from the signature — so we must substitute
     // them into the emitted text HERE, or they would become dangling
     // references.  {@link substitutedSlice} does exactly that.
-    let text = fragmentSource(decision.kept, env, code);
+    const source = fragmentSource(decision.kept, env, code);
     // The arm's own leading/trailing whitespace runs were block-fragment edges
     // (trimmed) in the original, but become INNER once spliced into the parent
     // fragment — keeping them would GAIN a space.  Strip them.  Under preserved
     // whitespace nothing was trimmed, so splice verbatim.
-    if (!ctx.preserve) text = text.replace(/^\s+|\s+$/g, '');
+    const text = ctx.preserve ? source : source.replace(/^\s+|\s+$/g, '');
     // A kept arm that is empty or pure whitespace renders nothing, exactly like a
     // full chain removal — route through the same seam handling so a separating
     // space is neither lost nor spuriously kept.
-    if (text === '' && !ctx.preserve) {
+    if (text === '' && (!ctx.preserve || ctx.inComponent)) {
       removeChain([decision.span], decision.span, code, s, dead, ctx);
+      return;
+    }
+    // An arm of nothing but comments or `{@debug}` gives a component no `children`;
+    // the block around it did.
+    const losesChildren =
+      ctx.inComponent && !decision.kept.nodes?.some((node) => isImplicitContent(node, code));
+    if (needsBlock(decision.kept, hiddenTransitions) || losesChildren) {
+      s.overwrite(decision.span[0], decision.span[1], `{#if true}${source}{/if}`);
+      dead.push(decision.span);
       return;
     }
     s.overwrite(decision.span[0], decision.span[1], text);
@@ -472,6 +487,43 @@ function applyChain(
     const { from, to, text } = decision.headerRewrite;
     s.overwrite(from, to, text);
   }
+}
+
+/** Nodes that declare a name in the block that directly holds them. */
+const SCOPED_TAGS = new Set(['ConstTag', 'DeclarationTag', 'SnippetBlock']);
+
+/** Blocks a local transition below them belongs to, instead of to one further out. */
+const TRANSITION_OWNERS = new Set(['IfBlock', 'EachBlock', 'AwaitBlock', 'KeyBlock']);
+
+/** Nodes that render content written in another place, or in another file. */
+const INDIRECT_RENDERS = new Set(['Component', 'SvelteSelf', 'RenderTag', 'SlotElement']);
+
+/**
+ * Does this arm mean something else without a block around it?  Its declarations would
+ * join the surrounding scope (where `{@const}` may not even be legal), and a local
+ * transition would play with the next block out instead of staying still when that one
+ * creates both.  With `hiddenTransitions`, anything rendered indirectly may hold one;
+ * `<svelte:component>` always may, since its component can come from anywhere.
+ */
+function needsBlock(arm: AnyNode, hiddenTransitions: boolean): boolean {
+  if (arm.nodes?.some((node) => SCOPED_TAGS.has(node.type))) return true;
+  let found = false;
+  walk<null>(arm, null, {
+    _(node, { next, stop }) {
+      if (TRANSITION_OWNERS.has(node.type)) return;
+      if (
+        isLocalTransition(node) ||
+        node.type === 'SvelteComponent' ||
+        (hiddenTransitions && INDIRECT_RENDERS.has(node.type))
+      ) {
+        found = true;
+        stop();
+        return;
+      }
+      next();
+    },
+  });
+  return found;
 }
 
 /** True when a chain folds away entirely (its whole span is the only removal). */
@@ -506,35 +558,57 @@ function foldTernaries(
   dead: Span[],
 ): void {
   if (env.size === 0) return; // ternaries fold only against known constants
-  walk<null>(fragment, null, {
-    ConditionalExpression(node, { next }) {
-      // Skip ternaries inside an already-removed/overwritten region (e.g. a dead
-      // `{#if}` arm, or an outer ternary we just folded): editing them would
-      // conflict, and they no longer appear in the output anyway.
-      if (inSpans(node, dead)) return;
-      const test = evaluate(node.test, env);
-      if (!test.known) {
-        next(); // test not provable: keep this ternary, but inner ones may fold
-        return;
-      }
-      const taken = test.value ? node.consequent : node.alternate;
-      // A taken arm always exists for a well-formed ConditionalExpression; guard
-      // defensively so a malformed tree never produces a bad slice.
-      if (!taken) {
-        next();
-        return;
-      }
-      // Emit the taken arm verbatim, but with any folded-prop references inside
-      // it already substituted: those props get dropped from the signature, so a
-      // raw slice would dangle (see {@link substitutedSlice}).
-      s.overwrite(
-        node.start,
-        node.end,
-        substitutedSlice(taken.start, taken.end, [taken], env, code),
-      );
-      dead.push([node.start, node.end]); // emitted verbatim -> off-limits, no recurse
+  walk<{ parent: AnyNode | null }>(
+    fragment,
+    { parent: null },
+    {
+      _(node, { state, next }) {
+        if (node.type !== 'ConditionalExpression') {
+          next({ parent: node });
+          return;
+        }
+        // Skip ternaries inside an already-removed/overwritten region (e.g. a dead
+        // `{#if}` arm, or an outer ternary we just folded): editing them would
+        // conflict, and they no longer appear in the output anyway.
+        if (inSpans(node, dead)) return;
+        const test = evaluate(node.test, env);
+        if (!test.known) {
+          next({ parent: node }); // test not provable: keep this ternary, but inner ones may fold
+          return;
+        }
+        const taken = test.value ? node.consequent : node.alternate;
+        // A taken arm always exists for a well-formed ConditionalExpression; guard
+        // defensively so a malformed tree never produces a bad slice.
+        if (!taken) {
+          next({ parent: node });
+          return;
+        }
+        // Emit the taken arm verbatim, but with any folded-prop references inside
+        // it already substituted: those props get dropped from the signature, so a
+        // raw slice would dangle (see {@link substitutedSlice}).
+        const arm = substitutedSlice(taken.start, taken.end, [taken], env, code);
+        s.overwrite(
+          node.start,
+          node.end,
+          needsParens(taken, state.parent, code) ? `(${arm})` : arm,
+        );
+        dead.push([node.start, node.end]); // emitted verbatim -> off-limits, no recurse
+      },
     },
-  });
+  );
+}
+
+/**
+ * Does the taken arm need parentheses where the conditional stood?  An arm is written
+ * with its own when it is a comma expression, which its span leaves out; and where a
+ * statement may stand, a leading `{` would open a block (`() => on ? { a } : b`).
+ */
+function needsParens(arm: AnyNode, parent: AnyNode | null, code: string): boolean {
+  return (
+    arm.type === 'SequenceExpression' ||
+    (code[arm.start] === '{' &&
+      (parent?.type === 'ArrowFunctionExpression' || parent?.type === 'ExpressionStatement'))
+  );
 }
 
 function removeCallSiteAttributes(

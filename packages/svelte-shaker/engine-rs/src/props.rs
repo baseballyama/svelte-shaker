@@ -59,6 +59,15 @@ pub(crate) struct PropsInfo {
     pub(crate) declaration: Value,
 }
 
+/// Is this declarator `{ … } = $props()`? Mirrors `isPropsPattern` in model.ts.
+pub(crate) fn is_props_pattern(declarator: &Value) -> bool {
+    let init = get(declarator, "init");
+    str_eq(get(declarator, "id"), "type", "ObjectPattern")
+        && str_eq(init, "type", "CallExpression")
+        && str_eq(get(init, "callee"), "type", "Identifier")
+        && str_eq(get(init, "callee"), "name", "$props")
+}
+
 /// `findPropsDeclaration` + the prop loop. `None` when the component has no
 /// `$props()` destructuring.
 pub(crate) fn declared_props_full(ast: &Value) -> Option<PropsInfo> {
@@ -73,14 +82,10 @@ pub(crate) fn declared_props_full(ast: &Value) -> Option<PropsInfo> {
         }
         let decls = arr(stmt, "declarations");
         for decl in decls {
-            let init = get(decl, "init");
-            let id = get(decl, "id");
-            let is_props_call = str_eq(init, "type", "CallExpression")
-                && str_eq(get(init, "callee"), "type", "Identifier")
-                && str_eq(get(init, "callee"), "name", "$props");
-            if !is_props_call || !str_eq(id, "type", "ObjectPattern") {
+            if !is_props_pattern(decl) {
                 continue;
             }
+            let id = get(decl, "id");
             let mut props = Vec::new();
             let mut has_rest = false;
             for p in arr(id, "properties") {
@@ -149,8 +154,12 @@ pub(crate) enum ReachableInputs {
 /// `computeReachableInputs`).  `props_info` is the clean-ObjectPattern match from
 /// {@link declared_props_full}; a second call, a non-ObjectPattern binding, or a
 /// rest falls back to `All`.  `$props.id()` (a member call) is not a `$props()`
-/// call, so it does not count.
+/// call, so it does not count.  A component that renders slotted content outside
+/// `$props()` ([`uses_legacy_slot_inputs`]) observes inputs no name lists.
 pub(crate) fn compute_reachable_inputs(ast: &Value, props_info: &Option<PropsInfo>) -> ReachableInputs {
+    if uses_legacy_slot_inputs(ast) {
+        return ReachableInputs::All;
+    }
     let calls = count_props_calls(get(ast, "instance"));
     if calls == 0 {
         return ReachableInputs::Names(HashSet::new()); // no `$props()` -> reads nothing
@@ -165,6 +174,20 @@ pub(crate) fn compute_reachable_inputs(ast: &Value, props_info: &Option<PropsInf
         }
         _ => ReachableInputs::All,
     }
+}
+
+/// True when the component observes slotted content outside `$props()`: a legacy
+/// `<slot>` element, or a read of the `$$slots` identifier. Mirrors
+/// `usesLegacySlotInputs` in model.ts.
+fn uses_legacy_slot_inputs(ast: &Value) -> bool {
+    let mut found = false;
+    for root in [get(ast, "fragment"), get(ast, "instance")] {
+        walk(root, &mut |node| {
+            found |= type_of(node) == Some("SlotElement")
+                || (type_of(node) == Some("Identifier") && str_eq(node, "name", "$$slots"));
+        });
+    }
+    found
 }
 
 /// True when a `$props()` ObjectPattern binds a prop whose external name is not a
@@ -214,7 +237,18 @@ pub(crate) struct ExplicitProp {
 
 pub(crate) struct CallSite {
     pub(crate) had_spread: bool,
+    /// Every name an expanded object-literal spread writes, overridden or not.
+    pub(crate) spread_names: HashSet<String>,
     pub(crate) explicit: HashMap<String, ExplicitProp>,
+}
+
+/// One call site the program still renders, seen from this fixpoint round.
+pub(crate) struct LiveSite<'a> {
+    pub(crate) site: &'a CallSite,
+    pub(crate) owner: &'a str,
+    /// The site sits in a span the owner's transform re-emits in one piece, so its
+    /// attributes stay as written.
+    pub(crate) frozen: bool,
 }
 
 pub(crate) fn dynamic_write(index: i64, last_spread: i64, expr: Value) -> ExplicitProp {
@@ -388,6 +422,7 @@ pub(crate) fn read_call_site(component: &Value) -> CallSite {
         }
     }
     let mut explicit: HashMap<String, ExplicitProp> = HashMap::new();
+    let mut spread_names: HashSet<String> = HashSet::new();
     for (pos, attr) in attrs.iter().enumerate() {
         let i = pos as i64;
         if type_of(attr) == Some("SpreadAttribute") {
@@ -395,6 +430,7 @@ pub(crate) fn read_call_site(component: &Value) -> CallSite {
             // an unknown spread is opaque (handled via had_spread/after_last_spread).
             if let Some(Some(entries)) = spread_entries.remove(&pos) {
                 for (name, val, expr) in entries {
+                    spread_names.insert(name.clone());
                     let prop = match val {
                         Some(v) => ExplicitProp {
                             value: Some(v),
@@ -445,7 +481,7 @@ pub(crate) fn read_call_site(component: &Value) -> CallSite {
     for name in synthesized_body_props(component) {
         explicit.insert(name, dynamic_write(attrs.len() as i64, last_spread, Value::Null));
     }
-    CallSite { had_spread: last_spread >= 0, explicit }
+    CallSite { had_spread: last_spread >= 0, spread_names, explicit }
 }
 
 // ---- value-set join --------------------------------------------------------
@@ -472,6 +508,39 @@ pub(crate) fn literal_default(expr: &Value) -> Option<Literal> {
     }
 }
 
+/// What the child's binding holds when a site passes `passed`. Destructuring runs the
+/// default for `undefined` — omitted or written out, but not for `null` — so the value is
+/// the default's, or `None` when the default is not a literal (`$bindable(…)`, a call).
+/// Mirrors `receivedValue` in call-site.ts.
+pub(crate) fn received_value(decl: &PropDecl, passed: &Literal) -> Option<Literal> {
+    match passed {
+        Literal::Undefined => literal_default(&decl.default),
+        _ => Some(passed.clone()),
+    }
+}
+
+/// Whether `site` still passes `name` after its attribute is removed, or cannot have it
+/// removed at all. A child that then drops `name` from `$props()` would find it in its
+/// `...rest`. Mirrors `keepsPassing` in call-site.ts.
+pub(crate) fn keeps_passing(live: &LiveSite, name: &str, owner_envs: &OwnerEnvs) -> bool {
+    if live.site.had_spread || live.site.spread_names.contains(name) {
+        return true;
+    }
+    let explicit = match live.site.explicit.get(name) {
+        Some(e) => e,
+        None => return false,
+    };
+    if live.frozen {
+        return true;
+    }
+    if !explicit.dynamic {
+        return false;
+    }
+    let empty: Env = HashMap::new();
+    let fold = owner_envs.get(live.owner).map(|e| &e.fold).unwrap_or(&empty);
+    explicit.expr.is_null() || evaluate(&explicit.expr, fold).is_none()
+}
+
 /// The OWNER component's forwardable knowledge, both local-keyed: `fold` collapses
 /// a prop to one literal (constFold), `narrow` holds a prop's known reachable set
 /// (narrow). A forwarded bare owner-prop reference can propagate either — the
@@ -486,7 +555,7 @@ pub(crate) type OwnerEnvs = HashMap<String, OwnerEnv>;
 
 pub(crate) fn value_set_for(
     decl: &PropDecl,
-    sites: &[(&CallSite, &str)],
+    sites: &[LiveSite],
     owner_envs: &OwnerEnvs,
 ) -> PropValueSet {
     let empty_fold: Env = HashMap::new();
@@ -494,12 +563,16 @@ pub(crate) fn value_set_for(
     let mut values = Vec::new();
     let mut dynamic = false;
     let mut top = false;
-    for (site, owner) in sites {
+    let mut add = |passed: &Literal, dynamic: &mut bool| match received_value(decl, passed) {
+        Some(v) => push_literal_unique(&mut values, v),
+        None => *dynamic = true,
+    };
+    for LiveSite { site, owner, .. } in sites {
         match site.explicit.get(&decl.name) {
             Some(e) if e.after_last_spread => {
                 if !e.dynamic {
                     if let Some(v) = &e.value {
-                        push_literal_unique(&mut values, v.clone());
+                        add(v, &mut dynamic);
                     }
                 } else {
                     // Interprocedural pass-through: resolve the forwarded expression
@@ -518,11 +591,11 @@ pub(crate) fn value_set_for(
                     let set = if e.expr.is_null() { None } else { set_var(&e.expr, narrow) };
                     if let Some(vs) = set {
                         for v in vs {
-                            push_literal_unique(&mut values, v.clone());
+                            add(v, &mut dynamic);
                         }
                     } else {
                         match if e.expr.is_null() { None } else { evaluate(&e.expr, fold) } {
-                            Some(v) => push_literal_unique(&mut values, v),
+                            Some(v) => add(&v, &mut dynamic),
                             None => dynamic = true,
                         }
                     }
@@ -532,10 +605,7 @@ pub(crate) fn value_set_for(
                 if site.had_spread {
                     top = true; // a spread may set it -> Unknown
                 } else {
-                    match literal_default(&decl.default) {
-                        Some(v) => push_literal_unique(&mut values, v),
-                        None => dynamic = true,
-                    }
+                    add(&Literal::Undefined, &mut dynamic); // omitted -> `undefined`
                 }
             }
         }

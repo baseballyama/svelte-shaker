@@ -5,9 +5,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
 const DIST = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
-const MAX_DIST_BYTES = 116_000;
-const MAX_JS_BYTES = 76_000;
-const MAX_JS_GZIP_BYTES = 24_500;
+const MAX_DIST_BYTES = 118_000;
+const MAX_JS_BYTES = 78_500;
+const MAX_JS_GZIP_BYTES = 25_000;
 
 /**
  * @param {string} dir

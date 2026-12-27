@@ -46,7 +46,7 @@ interface NativeEngine {
  * `svelte-shaker-engine-scan-native` package's minor version IS this number, and the
  * wrapper's `optionalDependencies` range targets it — otherwise the wrapper ships
  * depending on a published binary its own loader rejects. */
-export const EXPECTED_ENGINE_API_VERSION = 4;
+export const EXPECTED_ENGINE_API_VERSION = 5;
 
 /** Whether a loaded module is a native addon this engine can drive: the right
  * compatibility generation AND the `ShakeSession` shape (`parse` + `parseMore` +

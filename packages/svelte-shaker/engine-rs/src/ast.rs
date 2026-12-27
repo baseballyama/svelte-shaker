@@ -106,8 +106,9 @@ pub(crate) fn walk(root: &Value, f: &mut impl FnMut(&Value)) {
 }
 
 /// Add every identifier bound by a (possibly destructuring) pattern — bare
-/// identifiers, object/array destructuring, defaults and rest. Mirrors
-/// `addPatternNames` in analyze.ts.
+/// identifiers, object/array destructuring, defaults and rest. Svelte parses the
+/// pattern of `let:item={{ a }}` as an EXPRESSION, hence those node types. Mirrors
+/// `addPatternNames` in model.ts.
 pub(crate) fn add_pattern_names(pat: &Value, out: &mut Vec<String>) {
     // A non-null-asserted assignment target keeps its `TSNonNullExpression` wrapper
     // in every position but a bare `x = …` LHS — `x! += 1`, `[x!] = a`, `({k: x!} =
@@ -120,27 +121,26 @@ pub(crate) fn add_pattern_names(pat: &Value, out: &mut Vec<String>) {
                 push_unique(out, n);
             }
         }
-        Some("ObjectPattern") => {
+        Some("ObjectPattern" | "ObjectExpression") => {
             for p in arr(pat, "properties") {
-                match type_of(p) {
-                    Some("RestElement") => add_pattern_names(get(p, "argument"), out),
+                if type_of(p) == Some("Property") {
                     // `{ a }` / `{ a: b }` — the binding is the property *value*
                     // (falling back to the key for shorthand without an explicit value).
-                    Some("Property") => {
-                        let value = p.get("value").filter(|v| !v.is_null());
-                        add_pattern_names(value.unwrap_or_else(|| get(p, "key")), out);
-                    }
-                    _ => {}
+                    let value = p.get("value").filter(|v| !v.is_null());
+                    add_pattern_names(value.unwrap_or_else(|| get(p, "key")), out);
+                } else {
+                    add_pattern_names(p, out);
                 }
             }
         }
-        Some("ArrayPattern") => {
+        Some("ArrayPattern" | "ArrayExpression") => {
             for el in arr(pat, "elements") {
                 add_pattern_names(el, out);
             }
         }
         Some("AssignmentPattern") => add_pattern_names(get(pat, "left"), out),
-        Some("RestElement") => add_pattern_names(get(pat, "argument"), out),
+        Some("RestElement" | "SpreadElement") => add_pattern_names(get(pat, "argument"), out),
+        Some("TSParameterProperty") => add_pattern_names(get(pat, "parameter"), out),
         _ => {}
     }
 }
@@ -199,7 +199,7 @@ pub(crate) fn is_type_only_node(node: &Value) -> bool {
     }
 }
 
-/// Like `walk_parented_pruned`, but always descends and also threads the
+/// Like `walk_parented_pruned` over everything but types, and also threads the
 /// grandparent (the nearest object ancestor of the parent).  Arrays are not
 /// nodes, so they pass parent and grandparent through unchanged.
 pub(crate) fn walk_grandparented<'a, F: FnMut(&Value, Option<&Value>, Option<&Value>)>(
@@ -210,6 +210,9 @@ pub(crate) fn walk_grandparented<'a, F: FnMut(&Value, Option<&Value>, Option<&Va
 ) {
     match node {
         Value::Object(map) => {
+            if is_type_only_node(node) {
+                return;
+            }
             f(node, parent, grandparent);
             for v in map.values() {
                 walk_grandparented(v, Some(node), parent, f);
@@ -234,19 +237,17 @@ pub(crate) fn same_node(a: &Value, b: &Value) -> bool {
     a.get("start").is_some() && a.get("start") == b.get("start") && a.get("end") == b.get("end")
 }
 
-pub(crate) fn is_import_specifier_position(parent: &Value) -> bool {
+fn is_import_specifier_position(parent: &Value) -> bool {
     matches!(
         type_of(parent),
-        Some("ImportSpecifier")
-            | Some("ImportDefaultSpecifier")
-            | Some("ImportNamespaceSpecifier")
-            | Some("ExportSpecifier")
+        Some("ImportSpecifier") | Some("ImportDefaultSpecifier") | Some("ImportNamespaceSpecifier")
     )
 }
 
 /// Is this Identifier a runtime *value* read (so a component name here escapes)?
-/// Property keys, member names, and import/export specifier slots are not.
-/// Mirrors `isValueUse` in analyze.ts.
+/// Property keys, member names, import specifier slots and the exported name of an
+/// export specifier are not; `export { X }` does read `X`, for whoever holds the
+/// instance. Mirrors `isValueUse` in model.ts.
 pub(crate) fn is_value_use(node: &Value, parent: Option<&Value>) -> bool {
     let p = match parent {
         Some(p) => p,
@@ -265,41 +266,40 @@ pub(crate) fn is_value_use(node: &Value, parent: Option<&Value>) -> bool {
     {
         return false;
     }
-    if is_import_specifier_position(p) {
-        return false;
+    if str_eq(p, "type", "ExportSpecifier") {
+        return same_node(get(p, "local"), node);
     }
-    true
+    !is_import_specifier_position(p)
 }
 
-/// `isNonReference`: an Identifier used as a property key / member name / import
-/// specifier slot — not a value read, so a literal must NOT be substituted there.
+/// `isNonReference`: an Identifier that names a member, a label, a keyword or an
+/// import/export slot — not a value read, so a literal must NOT be substituted there.
 pub(crate) fn is_non_reference(node: &Value, parent: Option<&Value>) -> bool {
     let p = match parent {
         Some(p) => p,
         None => return false,
     };
-    if str_eq(p, "type", "MemberExpression") && !bool_field(p, "computed") && same_node(get(p, "property"), node) {
-        return true;
+    match type_of(p) {
+        Some("MemberExpression") => !bool_field(p, "computed") && same_node(get(p, "property"), node),
+        Some(
+            "Property"
+            | "PropertyDefinition"
+            | "MethodDefinition"
+            | "AccessorProperty"
+            | "TSAbstractPropertyDefinition"
+            | "TSAbstractMethodDefinition"
+            | "TSAbstractAccessorProperty",
+        ) => {
+            !bool_field(p, "computed")
+                && p.get("shorthand").and_then(Value::as_bool) != Some(true)
+                && same_node(get(p, "key"), node)
+        }
+        Some("TSEnumMember") => same_node(get(p, "id"), node),
+        Some("LabeledStatement" | "BreakStatement" | "ContinueStatement") => same_node(get(p, "label"), node),
+        // `new.target` / `import.meta` spell keywords with Identifier nodes.
+        Some("MetaProperty" | "ExportSpecifier") => true,
+        _ => is_import_specifier_position(p),
     }
-    if str_eq(p, "type", "Property")
-        && !bool_field(p, "computed")
-        && p.get("shorthand").and_then(Value::as_bool) != Some(true)
-        && same_node(get(p, "key"), node)
-    {
-        return true;
-    }
-    // TS type-member name (`interface Props { NAME?: T }` / a `{ NAME: T }` type
-    // literal / a method signature): the key is a member NAME in a type position,
-    // not a value read of a prop, so folding a same-named prop's literal into it
-    // would corrupt the type (`width?: number` -> `36?: number`). Mirror of the TS
-    // engine's `isNonReference` guard.
-    if (str_eq(p, "type", "TSPropertySignature") || str_eq(p, "type", "TSMethodSignature"))
-        && !bool_field(p, "computed")
-        && same_node(get(p, "key"), node)
-    {
-        return true;
-    }
-    is_import_specifier_position(p)
 }
 
 pub(crate) type Span = (i64, i64);

@@ -90,21 +90,22 @@ export interface FileModel {
    */
   childCalls: ChildCall[];
   /**
-   * Names this component binds OUTSIDE the `$props()` pattern — local `let` /
-   * `function` declarations in the instance script, and every template-scope
-   * binder (`{#each … as ctx, i}`, destructure patterns, `{#snippet name(p)}`,
-   * `{#await … then v}` / `{:catch e}`, `let:` directives).  A declared prop
+   * Names this component binds OUTSIDE the `$props()` pattern — by any declaration,
+   * parameter or `catch` in the instance script or a template expression, and by every
+   * template-scope binder (`{#each … as ctx, i}`, `{const x = …}`, `{#snippet
+   * name(p)}`, `{#await … then v}` / `{:catch e}`, `let:` directives).  A declared prop
    * whose name collides with any of these is a DIFFERENT entity inside that
    * scope, so folding/substituting/dropping it would corrupt the binding (and
    * often produce invalid Svelte).  We therefore never fold such a prop.
    */
   shadowedNames: Set<string>;
   /**
-   * Names that appear as a `{@debug …}` argument.  Svelte requires those to be
-   * bare identifiers, so substituting a folded literal there is invalid and
-   * dropping the prop dangles the reference — we never fold a prop named here.
+   * Names read where only a bare identifier may stand: a `{@debug …}` argument, or
+   * an `export { … }` of the instance.  Substituting a folded literal there is
+   * invalid and dropping the prop dangles the reference — we never fold a prop
+   * named here.
    */
-  debugNames: Set<string>;
+  pinnedNames: Set<string>;
   /**
    * Names the component WRITES TO — reassigns (`p = …`, `p += …`), mutates with
    * `++`/`--`, destructure-assigns (`({ p } = obj)`), or two-way `bind:`s.  A
@@ -146,6 +147,13 @@ export interface FileModel {
    * prop profile can no longer be observed from `<Child .../>` sites alone.
    */
   escapedComponents: Set<ComponentId>;
+  /** The component has a `<style>` and code that edits classes or attributes of a DOM
+   * node, so its markup does not say which selectors match (see {@link editsDom}). */
+  stylesFromScript: boolean;
+  /** Whatever a component, snippet or slot renders may carry a local transition.  Built
+   * from this file alone ({@link mayRenderTransition}), then `analyzeInput` makes it a
+   * fact of the whole program: that content is written in another place or file. */
+  hiddenTransitions: boolean;
   /** Reasons this whole component must be left untouched. */
   bailReasons: string[];
 }
@@ -255,11 +263,7 @@ export function buildModelFromInput(
     usesLegacySlotInputs(ast),
   );
   const childCalls = collectChildCalls(ast, imports);
-  const { shadowedNames, debugNames, writtenNames } = collectTemplateBindings(
-    ast,
-    instance,
-    propsDeclaration,
-  );
+  const { shadowedNames, pinnedNames, writtenNames } = collectBindings(ast);
   const implicitReads = collectImplicitReads(ast);
   const unreadDeclaredProps = computeUnreadDeclaredProps(
     ast,
@@ -267,7 +271,7 @@ export function buildModelFromInput(
     props,
     propsPattern,
     shadowedNames,
-    debugNames,
+    pinnedNames,
     writtenNames,
     implicitReads,
   );
@@ -299,11 +303,13 @@ export function buildModelFromInput(
     unreadDeclaredProps,
     childCalls,
     shadowedNames,
-    debugNames,
+    pinnedNames,
     writtenNames,
     implicitReads,
     scriptConstEnv,
     escapedComponents,
+    stylesFromScript: ast.css != null && editsDom(ast, propsPattern),
+    hiddenTransitions: mayRenderTransition(ast, imports, shadowedNames),
     bailReasons,
   };
 }
@@ -320,7 +326,7 @@ export function buildModelFromInput(
  *    binding, or a SECOND `$props()` call whose alias could re-read it via
  *    member access we do not track), or
  *  - it binds a nested pattern (no single local identifier), or
- *  - its local is shadowed / written / a `{@debug}` argument ({@link
+ *  - its local is shadowed / written / pinned to an identifier ({@link
  *    isFoldBlockedName}), where the reference's identity is ambiguous, or
  *  - its local is read implicitly ({@link FileModel.implicitReads}).
  * A `style:NAME` shorthand directive reads `NAME` too; it carries no identifier
@@ -332,7 +338,7 @@ function computeUnreadDeclaredProps(
   props: PropDecl[] | null,
   propsPattern: AnyNode | undefined,
   shadowedNames: Set<string>,
-  debugNames: Set<string>,
+  pinnedNames: Set<string>,
   writtenNames: Set<string>,
   implicitReads: Map<string, AnyNode[]>,
 ): Set<string> {
@@ -348,7 +354,7 @@ function computeUnreadDeclaredProps(
     if (decl.local === null) continue; // nested pattern: no single identifier
     if (
       shadowedNames.has(decl.local) ||
-      debugNames.has(decl.local) ||
+      pinnedNames.has(decl.local) ||
       writtenNames.has(decl.local) ||
       implicitReads.has(decl.local)
     )
@@ -506,12 +512,19 @@ function computeScriptConstEnv(
   countBindingNames(instance?.content, bindingCounts);
   countBindingNames(ast.fragment, bindingCounts);
 
-  // `writtenNames` (from collectTemplateBindings) scans the instance script and
+  // `writtenNames` (from collectBindings) scans the instance script and
   // the template but NOT the module script, so a module-internal write
   // (`<script module>let n = 0; function inc(){ n++ }</script>`) would be missed.
   // Close that gap here before admitting any module-level binding.
   const written = new Set(writtenNames);
-  collectScriptWrites(moduleScript?.content, written);
+  if (moduleScript) {
+    walk<null>(moduleScript, null, {
+      _(node, { next }) {
+        addWrittenNames(node, written);
+        next();
+      },
+    });
+  }
 
   // Module script runs before the instance and its bindings are visible to it,
   // so extend module-first, then instance, each in declaration order.
@@ -580,211 +593,177 @@ function isStateRuneCall(node: AnyNode | undefined): boolean {
 
 /**
  * Increment `counts` for every name a binding introduces in `root` (a `<script>`
- * Program or the template fragment): variable declarators (including
- * destructuring), function ids and parameters, and every template binder
- * ({@link collectTemplateBindings} covers the same binders).  A name whose total
+ * Program or the template fragment), by {@link addBoundNames}.  A name whose total
  * count exceeds one is bound in more than one place — a nested/duplicate
  * declaration or a template binder — so it is shadowed at some scope and is
  * disqualified from {@link computeScriptConstEnv}.
  */
 function countBindingNames(root: AnyNode | null | undefined, counts: Map<string, number>): void {
   if (!root) return;
-  const bump = (name: string | undefined): void => {
-    if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
-  };
-  const bumpPattern = (pattern: AnyNode | null | undefined): void => {
-    const names = new Set<string>();
-    addPatternNames(pattern, names);
-    for (const n of names) bump(n);
-  };
-  // A `try {} catch (e) {}` param is intentionally NOT counted: a call-site
-  // expression only resolves against the TOP-LEVEL script scope, which a
-  // catch-block-scoped name can never enter, so it cannot shadow a fold there.
   walk<null>(root, null, {
     _(node, { next }) {
-      switch (node.type) {
-        case 'VariableDeclarator':
-          bumpPattern(node.id);
-          break;
-        case 'FunctionDeclaration':
-        case 'FunctionExpression':
-        case 'ArrowFunctionExpression':
-          if (node.id?.type === 'Identifier') bump(node.id.name);
-          for (const p of node.params ?? []) bumpPattern(p);
-          break;
-        case 'EachBlock':
-          bumpPattern(node.context);
-          if (typeof node.index === 'string') bump(node.index);
-          break;
-        case 'SnippetBlock':
-          if (node.expression?.type === 'Identifier') bump(node.expression.name);
-          for (const p of node.parameters ?? []) bumpPattern(p);
-          break;
-        case 'AwaitBlock':
-          bumpPattern(node.value as AnyNode | undefined);
-          bumpPattern(node.error);
-          break;
-        case 'LetDirective':
-          bump(node.name);
-          break;
-        case 'ConstTag':
-          for (const d of node.declaration?.declarations ?? []) bumpPattern(d.id);
-          break;
-      }
-      next();
-    },
-  });
-}
-
-/** Add every name a `<script>` Program WRITES (bare-identifier assignment /
- * update targets, at any nesting) to `out` — the module-script counterpart of
- * the write collection {@link collectTemplateBindings} runs over the instance. */
-function collectScriptWrites(program: AnyNode | null | undefined, out: Set<string>): void {
-  if (!program) return;
-  walk<null>(program, null, {
-    AssignmentExpression(node, { next }) {
-      collectWrittenNames(node, out);
-      next();
-    },
-    UpdateExpression(node, { next }) {
-      collectWrittenNames(node, out);
+      const names = new Set<string>();
+      addBoundNames(node, names);
+      for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
       next();
     },
   });
 }
 
 /**
- * Collect every name bound by a TEMPLATE scope (so a same-named prop is a
- * different entity there) and every name used as a `{@debug}` argument.
- *
- * The instance-script `let`/`function` shadows handled by the old
- * {@link referencedAsBinding} are folded in here too, so one set answers "is
- * this prop name rebound anywhere we'd otherwise wrongly substitute it?".
- *
- * Template binders covered: `{#each expr as ctx, index (key)}` (`ctx` may be a
- * destructure pattern), `{#snippet name(params)}`, `{#await expr then value}` /
- * `{:catch error}`, and `let:foo` directives.  All of these introduce bindings
- * the transform's substitution pass is otherwise blind to.
+ * Collect, over the instance script and the template, every name bound outside the
+ * `$props()` pattern (so a same-named prop is a different entity there), every name read
+ * where only an identifier may stand, and every name written.  Scopes are not modelled:
+ * a name bound ANYWHERE is treated as rebound everywhere, which only costs a fold.
  */
-function collectTemplateBindings(
-  ast: Root,
-  instance: AnyNode | null | undefined,
-  propsDeclaration: AnyNode | undefined,
-): { shadowedNames: Set<string>; debugNames: Set<string>; writtenNames: Set<string> } {
+function collectBindings(ast: Root): {
+  shadowedNames: Set<string>;
+  pinnedNames: Set<string>;
+  writtenNames: Set<string>;
+} {
   const shadowedNames = new Set<string>();
-  const debugNames = new Set<string>();
+  const pinnedNames = new Set<string>();
   const writtenNames = new Set<string>();
-
-  // Instance-script `let` / `function` shadows (the original guard's job).
-  if (instance) {
-    walk<null>(instance, null, {
+  for (const root of [ast.instance, ast.fragment]) {
+    if (!root) continue;
+    walk<null>(root, null, {
       _(node, { next }) {
-        if (
-          (node.type === 'VariableDeclarator' || node.type === 'FunctionDeclaration') &&
-          node !== propsDeclaration &&
-          node.id?.type === 'Identifier' &&
-          node.id.name
-        ) {
-          shadowedNames.add(node.id.name);
-        }
-        // Function / arrow PARAMETERS rebind their names inside the callback
-        // body, so a prop sharing a parameter name is a DIFFERENT entity there.
-        // Substituting the prop's literal into the parameter slot emits invalid
-        // Svelte (`(x) =>` -> `(1) =>` "Assigning to rvalue") and corrupts any
-        // shadowed body reference. The destructure/`{#each as}`/snippet-param
-        // guard never covered these, so collect them here and bail such props.
-        if (
-          node.type === 'FunctionDeclaration' ||
-          node.type === 'FunctionExpression' ||
-          node.type === 'ArrowFunctionExpression'
-        ) {
-          for (const param of node.params ?? []) addPatternNames(param, shadowedNames);
-        }
-        collectWrittenNames(node, writtenNames);
+        // The `$props()` pattern is the one declaration left out: its names are the props.
+        if (node.type !== 'VariableDeclarator' || !isPropsPattern(node))
+          addBoundNames(node, shadowedNames);
+        addWrittenNames(node, writtenNames);
+        addPinnedNames(node, pinnedNames);
         next();
       },
     });
   }
-
-  walk<null>(ast.fragment, null, {
-    // Writes also live in the template: event handlers (`onclick={() => p = 1}`)
-    // and `bind:` directives both reassign their target.
-    BindDirective(node, { next }) {
-      // `bind:value={p}` / `bind:this={el}` writes back to `p`.  A member target
-      // (`bind:value={o.x}`) is an object mutation, not a scalar-prop rebind, so
-      // it is not collected — matching the assignment handling below.
-      if (node.expression?.type === 'Identifier' && node.expression.name)
-        writtenNames.add(node.expression.name);
-      next();
-    },
-    AssignmentExpression(node, { next }) {
-      collectWrittenNames(node, writtenNames);
-      next();
-    },
-    UpdateExpression(node, { next }) {
-      collectWrittenNames(node, writtenNames);
-      next();
-    },
-    EachBlock(node, { next }) {
-      addPatternNames(node.context, shadowedNames);
-      if (typeof node.index === 'string') shadowedNames.add(node.index);
-      next();
-    },
-    SnippetBlock(node, { next }) {
-      // The snippet NAME itself is a binding, and so is every parameter.
-      if (node.expression?.type === 'Identifier' && node.expression.name)
-        shadowedNames.add(node.expression.name);
-      for (const p of node.parameters ?? []) addPatternNames(p, shadowedNames);
-      next();
-    },
-    AwaitBlock(node, { next }) {
-      // `then` value / `catch` error bindings (`value` is the loose `unknown`).
-      addPatternNames(node.value as AnyNode | undefined, shadowedNames);
-      addPatternNames(node.error, shadowedNames);
-      next();
-    },
-    LetDirective(node, { next }) {
-      // `let:foo` binds `foo` (or `let:foo={value}` re-binds it) in the slot.
-      if (node.name) shadowedNames.add(node.name);
-      next();
-    },
-    ConstTag(node, { next }) {
-      // `{@const x = …}` binds `x`; treat it as a shadow too.
-      for (const d of node.declaration?.declarations ?? []) addPatternNames(d.id, shadowedNames);
-      next();
-    },
-    DebugTag(node, { next }) {
-      for (const ident of node.identifiers ?? [])
-        if (ident.type === 'Identifier' && ident.name) debugNames.add(ident.name);
-      next();
-    },
-  });
-
-  return { shadowedNames, debugNames, writtenNames };
+  return { shadowedNames, pinnedNames, writtenNames };
 }
 
 /**
- * Add the names an assignment / update expression WRITES to `out`.  Handles a
- * bare-identifier target (`p = …`, `p += …`, `p++`) and a destructuring
- * assignment (`({ p } = obj)`, `[p] = xs`) via {@link addPatternNames}.  A
- * MemberExpression target (`o.x = …`, `o.x++`) is an object mutation, not a
- * scalar-prop rebind, so it is intentionally skipped (`addPatternNames` ignores
- * it), matching the fold targets this guard protects.
+ * Add the names `node` itself binds to `out`; the declarations nested in it are nodes of
+ * their own (`{@const}` and `{const}` hold a `VariableDeclaration`).
  */
-function collectWrittenNames(node: AnyNode, out: Set<string>): void {
-  if (node.type === 'AssignmentExpression') addPatternNames(node.left, out);
-  else if (node.type === 'UpdateExpression') {
-    // `x!++` keeps the `!` as a `TSNonNullExpression` around the target (only a
-    // bare `x = …` LHS is normalized to the identifier), so read through it or the
-    // write goes uncounted and the name is wrongly admitted as a constant.
-    const arg = unwrapTsAssertions(node.argument);
-    if (arg?.type === 'Identifier' && arg.name) out.add(arg.name);
+function addBoundNames(node: AnyNode, out: Set<string>): void {
+  switch (node.type) {
+    case 'VariableDeclarator':
+      addPatternNames(node.id, out);
+      return;
+    case 'FunctionDeclaration':
+    case 'FunctionExpression':
+    case 'ArrowFunctionExpression':
+    case 'TSDeclareFunction':
+    case 'TSDeclareMethod':
+      addPatternNames(node.id, out);
+      for (const param of node.params ?? []) addPatternNames(param, out);
+      return;
+    case 'ClassDeclaration':
+    case 'ClassExpression':
+      addPatternNames(node.id, out);
+      return;
+    case 'CatchClause':
+      addPatternNames(node.param, out);
+      return;
+    case 'EachBlock':
+      addPatternNames(node.context, out);
+      if (typeof node.index === 'string') out.add(node.index);
+      return;
+    case 'SnippetBlock':
+      addPatternNames(node.expression, out);
+      for (const param of node.parameters ?? []) addPatternNames(param, out);
+      return;
+    case 'AwaitBlock':
+      addPatternNames(node.value as AnyNode | undefined, out);
+      addPatternNames(node.error, out);
+      return;
+    case 'LetDirective':
+      // `let:foo` binds `foo`; `let:foo={pattern}` binds the pattern's names instead.
+      if (node.expression) addPatternNames(node.expression, out);
+      else if (node.name) out.add(node.name);
+      return;
+  }
+}
+
+/** Add the names `node` reads where only a bare identifier may stand to `out`. */
+function addPinnedNames(node: AnyNode, out: Set<string>): void {
+  if (node.type === 'DebugTag') {
+    for (const ident of node.identifiers ?? []) addPatternNames(ident, out);
+  } else if (node.type === 'ExportSpecifier') {
+    addPatternNames(node.local, out);
   }
 }
 
 /**
+ * Add the names `node` WRITES to `out`: an assignment or update, a `bind:`, or the head
+ * of a `for (p of …)` that declares nothing.  A MemberExpression target (`o.x = …`,
+ * `bind:value={o.x}`) is an object mutation, not a scalar-prop rebind, so
+ * {@link addPatternNames} skips it, matching the fold targets this guard protects.
+ */
+function addWrittenNames(node: AnyNode, out: Set<string>): void {
+  switch (node.type) {
+    case 'AssignmentExpression':
+      addPatternNames(node.left, out);
+      return;
+    case 'UpdateExpression':
+      addPatternNames(node.argument, out);
+      return;
+    case 'ForOfStatement':
+    case 'ForInStatement':
+      // A `VariableDeclaration` head is no pattern: its declarators bind, not write.
+      addPatternNames(node.left, out);
+      return;
+    case 'BindDirective':
+      addPatternNames(node.expression, out);
+      return;
+  }
+}
+
+/** Members through which code reaches the attributes and classes of a DOM node. */
+const DOM_EDITS = new Set([
+  'classList',
+  'className',
+  'setAttribute',
+  'removeAttribute',
+  'toggleAttribute',
+  'dataset',
+]);
+
+/**
+ * Whether any code of the component reads a {@link DOM_EDITS} member, off any object:
+ * nothing here knows which values are DOM nodes.
+ */
+function editsDom(ast: Root, propsPattern: AnyNode | undefined): boolean {
+  let found = false;
+  const isEdit = (key: AnyNode | undefined, computed: boolean | undefined): boolean => {
+    const name = computed ? undefined : key?.name;
+    return DOM_EDITS.has(name ?? (typeof key?.value === 'string' ? key.value : ''));
+  };
+  for (const root of [ast.module, ast.instance, ast.fragment]) {
+    if (!root || found) continue;
+    walk<null>(root, null, {
+      _(node, { next, stop }) {
+        if (
+          (node.type === 'MemberExpression' && isEdit(node.property, node.computed)) ||
+          // `let { className } = $props()` names a prop, not a member of a node.
+          (node.type === 'ObjectPattern' &&
+            node !== propsPattern &&
+            node.properties?.some((p) => p.type === 'Property' && isEdit(p.key, p.computed)))
+        ) {
+          found = true;
+          stop();
+          return;
+        }
+        next();
+      },
+    });
+  }
+  return found;
+}
+
+/**
  * Add every identifier bound by a (possibly destructuring) pattern to `out`.
- * Handles bare identifiers, object/array destructuring, defaults and rest.
+ * Handles bare identifiers, object/array destructuring, defaults and rest.  Svelte
+ * parses the pattern of `let:item={{ a }}` as an EXPRESSION, hence those node types.
  */
 function addPatternNames(pattern: AnyNode | null | undefined, out: Set<string>): void {
   // A non-null-asserted assignment target keeps its `TSNonNullExpression` wrapper
@@ -798,21 +777,26 @@ function addPatternNames(pattern: AnyNode | null | undefined, out: Set<string>):
       if (pattern.name) out.add(pattern.name);
       return;
     case 'ObjectPattern':
+    case 'ObjectExpression':
       for (const prop of pattern.properties ?? []) {
-        if (prop.type === 'RestElement') addPatternNames(prop.argument, out);
         // `{ a }` / `{ a: b }` — the binding is the property *value*.
-        else if (prop.type === 'Property')
-          addPatternNames((prop.value as AnyNode) ?? prop.key, out);
+        if (prop.type === 'Property') addPatternNames((prop.value as AnyNode) ?? prop.key, out);
+        else addPatternNames(prop, out);
       }
       return;
     case 'ArrayPattern':
+    case 'ArrayExpression':
       for (const el of pattern.elements ?? []) addPatternNames(el, out);
       return;
     case 'AssignmentPattern':
       addPatternNames(pattern.left, out);
       return;
     case 'RestElement':
+    case 'SpreadElement':
       addPatternNames(pattern.argument, out);
+      return;
+    case 'TSParameterProperty':
+      addPatternNames(pattern.parameter, out);
       return;
     default:
       return;
@@ -885,8 +869,7 @@ function collectEscapedComponents(
             node.type === 'Identifier' &&
             node.name &&
             (imports.has(node.name) || namespaceLocals.has(node.name)) &&
-            isValueUse(node, state.parent) &&
-            !isImportSpecifierPosition(state.parent)
+            isValueUse(node, state.parent)
           ) {
             flag(node.name);
           }
@@ -921,8 +904,9 @@ export function isTypeOnlyNode(node: AnyNode): boolean {
 
 /**
  * Is this Identifier used as a runtime *value* (so a component name here would
- * escape)?  Property keys, member names and import/export specifier slots are
- * not value reads; everything else conservatively counts as one.
+ * escape)?  Property keys, member names, import specifier slots and the exported name
+ * of an export specifier are not value reads; everything else conservatively counts as
+ * one — `export { X }` included, which hands `X` to whoever holds the instance.
  */
 export function isValueUse(node: AnyNode, parent: AnyNode | null): boolean {
   if (!parent) return false;
@@ -935,18 +919,48 @@ export function isValueUse(node: AnyNode, parent: AnyNode | null): boolean {
     parent.shorthand !== true
   )
     return false;
-  if (isImportSpecifierPosition(parent)) return false;
-  return true;
+  if (parent.type === 'ExportSpecifier') return parent.local === node;
+  return !IMPORT_SPECIFIERS.has(parent.type);
 }
 
-function isImportSpecifierPosition(parent: AnyNode | null): boolean {
-  return (
-    parent != null &&
-    (parent.type === 'ImportSpecifier' ||
-      parent.type === 'ImportDefaultSpecifier' ||
-      parent.type === 'ImportNamespaceSpecifier' ||
-      parent.type === 'ExportSpecifier')
-  );
+const IMPORT_SPECIFIERS = new Set([
+  'ImportSpecifier',
+  'ImportDefaultSpecifier',
+  'ImportNamespaceSpecifier',
+]);
+
+/** Is this a transition that only plays with the block it belongs to? */
+export function isLocalTransition(node: AnyNode): boolean {
+  return node.type === 'TransitionDirective' && !node.modifiers?.includes('global');
+}
+
+/**
+ * Does this file hold a local transition, or a tag that names no `.svelte` of the graph
+ * for certain, whose component may hold one unseen?  `<svelte:component>` is not counted:
+ * what it renders is normally a component of the graph, counted where it is written, and
+ * one use would keep blocks all over the program.
+ */
+function mayRenderTransition(
+  ast: Root,
+  imports: Map<string, ComponentId>,
+  shadowedNames: Set<string>,
+): boolean {
+  let found = false;
+  walk<null>(ast.fragment, null, {
+    _(node, { next, stop }) {
+      if (
+        isLocalTransition(node) ||
+        (node.type === 'Component' &&
+          (!imports.has(node.name!) || shadowedNames.has(node.name!.split('.')[0]!)))
+      ) {
+        found = true;
+        stop();
+        return;
+      }
+      next();
+    },
+  });
+  return found;
 }
 
 /** Every `<Child .../>` this component renders, paired with its resolved id. */
@@ -1071,21 +1085,24 @@ function findPropsDeclaration(instance: AnyNode): {
   for (const stmt of program?.body ?? []) {
     if (stmt.type !== 'VariableDeclaration') continue;
     for (const decl of stmt.declarations ?? []) {
-      const init = decl.init;
-      const id = decl.id;
-      if (
-        init?.type === 'CallExpression' &&
-        init.callee?.type === 'Identifier' &&
-        init.callee.name === '$props' &&
-        id?.type === 'ObjectPattern'
-      ) {
+      if (isPropsPattern(decl)) {
         return {
           declaration: stmt,
-          pattern: id,
+          pattern: decl.id!,
           sharesStatement: (stmt.declarations?.length ?? 1) > 1,
         };
       }
     }
   }
   return null;
+}
+
+/** Is this declarator `{ … } = $props()`? */
+function isPropsPattern({ id, init }: AnyNode): boolean {
+  return (
+    id?.type === 'ObjectPattern' &&
+    init?.type === 'CallExpression' &&
+    init.callee?.type === 'Identifier' &&
+    init.callee.name === '$props'
+  );
 }

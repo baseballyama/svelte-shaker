@@ -3,7 +3,7 @@
 //! gate proves it strictly shrinks the reachable module bytes.
 //!
 //! The graph/gate logic is native and reuses the always-on-folds substrate
-//! (`shake_body`, `compute_dead_spans`, `read_call_site`, `dead_spans_for_plans`),
+//! (`shake_body`, `compute_fold_spans_ir`, `read_call_site`, `fold_spans_for_plans`),
 //! so the ONLY thing crossing back to JS is the per-module size proxy `ownSize`
 //! (svelte compile), passed as a callback.  Using the SAME compiler the TS engine
 //! uses makes every decision byte-identical; validated by the differential
@@ -13,13 +13,13 @@ use serde_json::Value;
 use hashbrown::{HashMap, HashSet};
 
 use crate::ast::*;
-use crate::dead_code::compute_dead_spans_ir;
+use crate::dead_code::compute_fold_spans_ir;
 use crate::eval::{Env, Literal, SetEnv};
 use crate::plan::{
-    dead_spans_for_plans, is_fold_blocked, remap_to_local_names, CallSiteNode, ComponentPlan, Model,
+    fold_spans_for_plans, is_fold_blocked, remap_to_local_names, CallSiteNode, ComponentPlan, Model,
     Plans,
 };
-use crate::props::PropDecl;
+use crate::props::{received_value, PropDecl};
 use crate::shake::{remove_attr_with_space, shake_body};
 use crate::transform::MagicEdit;
 
@@ -57,6 +57,7 @@ pub(crate) struct MonoBinding {
     pub(crate) node: CallSiteNode,
     /// `<childId>?shaker_variant=<n>` request specifier this site resolves to.
     pub(crate) variant_spec: String,
+    /// The props this site froze and need not pass.
     pub(crate) shape: Vec<(String, Literal)>,
 }
 
@@ -76,25 +77,32 @@ pub(crate) fn variant_id(child_id: &str, n: usize) -> String {
 
 /// (env, set_env) for a child's constant-fold constants PLUS a call site's extra literals;
 /// a prop frozen by `extra`/constFold is a constant, so it leaves the narrow set.
-pub(crate) fn env_with_extra(plan: &ComponentPlan, extra: &[(String, Literal)]) -> (Env, SetEnv) {
-    let mut env: Env = plan.const_env();
+///
+/// A child with `...rest` keeps its frozen props declared, as one-value sets: without
+/// them, what a spread at the site still passes would land in `rest`.
+pub(crate) fn env_with_extra(child: &Model, plan: &ComponentPlan, extra: &[(String, Literal)]) -> (Env, SetEnv) {
+    let mut env = plan.const_env();
+    let mut set_env = plan.set_env();
     for (k, v) in extra {
-        env.insert(k.clone(), v.clone());
-    }
-    let mut set_env: SetEnv = HashMap::new();
-    for (k, v) in &plan.narrow {
-        if !env.contains_key(k) {
-            set_env.insert(k.clone(), v.clone());
+        if has_rest(child) {
+            set_env.insert(k.clone(), vec![v.clone()]);
+        } else {
+            env.insert(k.clone(), v.clone());
+            set_env.remove(k);
         }
     }
     (env, set_env)
+}
+
+fn has_rest(child: &Model) -> bool {
+    child.props_info.as_ref().is_some_and(|p| p.has_rest)
 }
 
 /// The residual source for a child under an augmented fold environment — the SAME
 /// always-on-folds pipeline (`shake_body`) the whole-program transform uses.  Mirrors
 /// `renderResidual`; `extra = []` yields the base residual.
 pub(crate) fn render_residual(child: &Model, plan: &ComponentPlan, code: &str, extra: &[(String, Literal)]) -> String {
-    let (env, set_env) = env_with_extra(plan, extra);
+    let (env, set_env) = env_with_extra(child, plan, extra);
     let mut edits = MagicEdit::new(code);
     let mut dead = Vec::new();
     // Mono specializes ONE call site; the unread-declared drop (docs §PR7) is a
@@ -145,7 +153,7 @@ fn shape_key(shape: &[(String, Literal)]) -> String {
 pub(crate) fn live_children_for_env(model: &Model, env: &Env, set_env: &SetEnv) -> Vec<String> {
     let local_env = remap_to_local_names(env, model);
     let local_set = remap_to_local_names(set_env, model);
-    let dead = compute_dead_spans_ir(&model.ir.fragment, &local_env, &local_set);
+    let dead = compute_fold_spans_ir(&model.ir.fragment, &local_env, &local_set).dead;
     let mut out = Vec::new();
     for call in &model.child_calls {
         if !dead.is_empty() && span_in_spans(call.node.span, &dead) {
@@ -176,6 +184,36 @@ fn passes_dropped_prop(owner: &Model, models_by_id: &HashMap<&str, &Model>, plan
                 })
         })
     })
+}
+
+/// The instance script's import that binds `tag`, whose place a specialized copy takes so
+/// that modules and stylesheets keep their order. A member tag (`<ns.Child/>`) has none:
+/// its namespace import brings in every other member too. Mirrors mono-rewrite.ts
+/// `importOf`.
+fn import_of<'a>(owner: &'a Model, tag: &str) -> Option<&'a Value> {
+    arr(get(get(&owner.ast, "instance"), "content"), "body").iter().find(|stmt| {
+        type_of(stmt) == Some("ImportDeclaration")
+            && arr(stmt, "specifiers").iter().any(|s| str_eq(get(s, "local"), "name", tag))
+    })
+}
+
+/// Whether the child's `<script module>` runs code or holds state of its own. A module
+/// runs once however often the component renders; every specialized copy would run it
+/// again and keep a state apart. Imports, re-exports and types are safe to repeat.
+/// Mirrors mono.ts `hasModuleCode`.
+fn has_module_code(child: &Model) -> bool {
+    arr(get(get(&child.ast, "module"), "content"), "body").iter().any(|stmt| match type_of(stmt) {
+        Some("ImportDeclaration" | "ExportAllDeclaration") => false,
+        Some("ExportNamedDeclaration") => {
+            let declaration = get(stmt, "declaration");
+            !declaration.is_null() && !is_type_only_statement(declaration)
+        }
+        _ => !is_type_only_statement(stmt),
+    })
+}
+
+fn is_type_only_statement(stmt: &Value) -> bool {
+    is_type_only_node(stmt) || bool_field(stmt, "declare") || type_of(stmt) == Some("EmptyStatement")
 }
 
 /// Whether the app-wide plan folds a prop that is read implicitly (`$name`,
@@ -237,8 +275,9 @@ pub(crate) fn specializable_shape(
         if explicit.dynamic || !explicit.after_last_spread {
             continue; // not a literal a spread cannot override
         }
-        if let Some(v) = &explicit.value {
-            shape.push((name.clone(), v.clone()));
+        let received = explicit.value.as_ref().and_then(|v| received_value(decl, v));
+        if let Some(v) = received.filter(Literal::is_foldable) {
+            shape.push((name.clone(), v));
         }
     }
     shape
@@ -398,7 +437,7 @@ pub(crate) fn monomorphize(
     }
 
     let models_by_id: HashMap<&str, &Model> = models.iter().map(|m| (m.id.as_str(), m)).collect();
-    let dead_spans = dead_spans_for_plans(models, plans);
+    let fold_spans = fold_spans_for_plans(models, plans);
 
     // base residual + base render graph (computed once for all candidates).
     let mut base_source: HashMap<String, String> = HashMap::new();
@@ -428,11 +467,10 @@ pub(crate) fn monomorphize(
     // change: a miss recomputes the identical string.
     let mut residual_cache: HashMap<String, HashMap<String, String>> = HashMap::new();
     for owner in models {
-        let empty = Vec::new();
-        let dead = dead_spans.get(&owner.id).unwrap_or(&empty);
+        let spans = fold_spans.get(&owner.id);
         for call in &owner.child_calls {
             let child_id = &call.child_id;
-            if !dead.is_empty() && span_in_spans(call.node.span, dead) {
+            if spans.is_some_and(|s| span_in_spans(call.node.span, &s.dead)) {
                 continue; // dead site
             }
             let child = match models_by_id.get(child_id.as_str()) {
@@ -446,6 +484,11 @@ pub(crate) fn monomorphize(
             let no_props = child.props_info.as_ref().map(|p| p.props.is_empty()).unwrap_or(true);
             if child_plan.bail
                 || no_props
+                // The site cannot be rewritten: its span is re-emitted in one piece, or no
+                // import says where the copy's belongs.
+                || spans.is_some_and(|s| span_in_spans(call.node.span, &s.reemitted))
+                || import_of(owner, &call.node.name).is_none()
+                || has_module_code(child)
                 || folds_implicit_read(child, child_plan)
                 || passes_dropped_prop(child, &models_by_id, plans)
             {
@@ -537,7 +580,7 @@ pub(crate) fn monomorphize(
             let n = nw_variants.len();
             residual_to_n.insert(site.code.clone(), n);
             let vid = variant_id(child_id, n);
-            let (env, set_env) = env_with_extra(child_plan, &site.shape);
+            let (env, set_env) = env_with_extra(child_model, child_plan, &site.shape);
             nw_children.insert(vid.clone(), live_children_for_env(child_model, &env, &set_env));
             nw_variants.push((vid, site.code.clone()));
         }
@@ -564,7 +607,8 @@ pub(crate) fn monomorphize(
                 owner: site.owner.clone(),
                 node: site.node.clone(),
                 variant_spec: variant_specifier(child_id, n),
-                shape: site.shape.clone(),
+                // A child with `...rest` still declares them (`env_with_extra`).
+                shape: if has_rest(child_model) { Vec::new() } else { site.shape.clone() },
             });
         }
     }
@@ -572,7 +616,8 @@ pub(crate) fn monomorphize(
     (variants, bindings)
 }
 
-/// Rewrite each bound `<Child …>` site to import + render a specialized variant,
+/// Rewrite each bound `<Child …>` site to import (right after the import of the component
+/// it replaces) and render a specialized variant,
 /// stripping the frozen-prop attributes.  Mirrors `rewriteBoundCallSites`.
 pub(crate) fn rewrite_bound_call_sites(
     models_by_id: &HashMap<&str, &Model>,
@@ -603,7 +648,6 @@ pub(crate) fn rewrite_bound_call_sites(
         };
         let list = &by_owner[owner_id];
         let mut local_for: HashMap<String, String> = HashMap::new();
-        let mut imports_to_add: Vec<(String, String)> = Vec::new();
         let mut counter = 0usize;
         for b in list {
             let original = b.node.name.as_str();
@@ -613,14 +657,15 @@ pub(crate) fn rewrite_bound_call_sites(
                     let l = format!("{}__shaker_v{}", original, counter);
                     counter += 1;
                     local_for.insert(b.variant_spec.clone(), l.clone());
-                    imports_to_add.push((l.clone(), b.variant_spec.clone()));
+                    // `monomorphize` binds only sites whose import it found.
+                    if let Some(import) = import_of(model, original) {
+                        let spec = Value::from(b.variant_spec.as_str());
+                        edits.append_left(off(import, "end") as usize, &format!("\n  import {l} from {spec};"));
+                    }
                     l
                 }
             };
             rewrite_one_site(code, &b.node, &local, &b.shape, edits);
-        }
-        if !imports_to_add.is_empty() {
-            inject_imports(model, &imports_to_add, edits);
         }
     }
 }
@@ -686,34 +731,4 @@ pub(crate) fn rewrite_one_site(
             remove_attr_with_space(attr, edits);
         }
     }
-}
-
-/// Inject `import <local> from "<spec>";` lines into the owner's instance script
-/// (or a fresh `<script>` when it has none).  Mirrors `injectImports`.
-pub(crate) fn inject_imports(model: &Model, imports: &[(String, String)], edits: &mut MagicEdit) {
-    let lines = imports
-        .iter()
-        .map(|(local, spec)| {
-            let quoted = serde_json::to_string(spec).unwrap_or_else(|_| format!("\"{}\"", spec));
-            format!("  import {} from {};", local, quoted)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let instance = model.ast.get("instance").filter(|v| !v.is_null());
-    let body = instance
-        .and_then(|i| i.get("content"))
-        .and_then(|c| c.get("body"))
-        .and_then(Value::as_array);
-    if let Some(b) = body {
-        if let Some(last) = b.last() {
-            edits.append_left(off(last, "end") as usize, &format!("\n{}", lines));
-            return;
-        }
-    }
-    if let Some(content) = instance.and_then(|i| i.get("content")).filter(|v| !v.is_null()) {
-        edits.append_left(off(content, "start") as usize, &format!("\n{}\n", lines));
-        return;
-    }
-    edits.prepend(&format!("<script>\n{}\n</script>\n", lines));
 }

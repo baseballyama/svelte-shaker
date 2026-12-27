@@ -58,9 +58,10 @@
 import MagicString from 'magic-string';
 import { inSpans } from './dead.js';
 import { shakeBody } from './transform.js';
-import { deadSpansForPlans, isFoldBlockedName } from './analyze.js';
-import { readCallSite } from './call-site.js';
-import type { FileModel, PropDecl } from './model.js';
+import { foldSpansForPlans, isFoldBlockedName } from './analyze.js';
+import { readCallSite, receivedValue } from './call-site.js';
+import { importOf } from './mono-rewrite.js';
+import { isTypeOnlyNode, type FileModel, type PropDecl } from './model.js';
 import { parseSvelte, walk, type AnyNode, type Root } from './parse.js';
 import { isFoldableValue, type ComponentId, type ComponentPlan, type Literal } from './ir.js';
 
@@ -136,7 +137,7 @@ export interface CallSiteBinding {
   /** The variant this site resolves to. */
   variantId: string;
   /**
-   * The props THIS site froze to a literal.  May differ from the resolved
+   * The props THIS site froze to a literal and need not pass.  May differ from the resolved
    * variant's `foldedProps` when two shapes dedup to one residual (a frozen prop
    * that the residual ignores); the rewrite must strip THIS site's frozen attrs,
    * so the binding carries its own shape rather than the dedup target's.
@@ -187,7 +188,7 @@ export function monomorphize(
 
   // Exclude call sites inside a dead `{#if}` span — the SAME predicate the
   // fixpoint and transform use, so we never specialize a site that vanishes.
-  const deadSpans = deadSpansForPlans(models, plans);
+  const foldSpans = foldSpansForPlans(models, plans);
 
   // (1) Gather, per child, EVERY live `<Child .../>` site and whether it folds
   // anything extra.  A child is only a specialization candidate if every one of
@@ -201,9 +202,9 @@ export function monomorphize(
   const residualCache = new Map<ComponentId, Map<string, string>>();
 
   for (const owner of models.values()) {
-    const dead = deadSpans.get(owner.id) ?? [];
+    const spans = foldSpans.get(owner.id);
     for (const call of owner.childCalls) {
-      if (dead.length > 0 && inSpans(call.node, dead)) continue; // dead site
+      if (spans && inSpans(call.node, spans.dead)) continue; // dead site
       const child = models.get(call.childId);
       const childPlan = plans.get(call.childId);
       if (!child || !childPlan) continue;
@@ -213,6 +214,11 @@ export function monomorphize(
         childPlan.bail ||
         !child.props ||
         child.props.length === 0 ||
+        // The site cannot be rewritten: its span is re-emitted in one piece, or no
+        // import says where the copy's belongs.
+        (spans && inSpans(call.node, spans.reemitted)) ||
+        !importOf(owner, call.node.name!) ||
+        hasModuleCode(child) ||
         foldsImplicitRead(child, childPlan) ||
         passesDroppedProp(child, models, plans)
       ) {
@@ -346,6 +352,7 @@ export function monomorphize(
       continue;
 
     // The gate passed: emit the variants and bind every live site.
+    const childModel = models.get(childId)!;
     for (const v of variantSources) {
       const site = sites.find((s) => s.code === v.code)!;
       variants.set(v.id, {
@@ -361,7 +368,8 @@ export function monomorphize(
         childId,
         node: site.node,
         variantId: residualToVariant.get(site.code)!,
-        foldedProps: site.shape,
+        // A child with `...rest` still declares them ({@link renderResidual}).
+        foldedProps: childModel.hasRestProp ? new Map() : site.shape,
       });
     }
   }
@@ -583,8 +591,10 @@ function specializableShape(
     // The value must be a literal this site genuinely passes and no spread can
     // override — exactly the analysis's "safely explicit" condition.
     if (explicit.dynamic || !explicit.afterLastSpread) continue;
-    if (!isFoldableValue(explicit.value)) continue; // no safe source form — exactly as constant fold
-    shape.set(name, explicit.value);
+    const received = receivedValue(decl, explicit.value);
+    // No safe source form — exactly as constant fold.
+    if (!received.known || !isFoldableValue(received.value)) continue;
+    shape.set(name, received.value);
   }
   return shape;
 }
@@ -617,6 +627,23 @@ function passesDroppedProp(
 }
 
 /**
+ * Whether the child's `<script module>` runs code or holds state of its own.  A module
+ * runs once however often the component renders; every specialized copy would run it
+ * again and keep a state apart.  Imports, re-exports and types are safe to repeat.
+ */
+function hasModuleCode(child: FileModel): boolean {
+  return (child.ast.module?.content?.body ?? []).some((stmt) => {
+    if (stmt.type === 'ImportDeclaration' || stmt.type === 'ExportAllDeclaration') return false;
+    if (stmt.type !== 'ExportNamedDeclaration') return !isTypeOnlyStatement(stmt);
+    return stmt.declaration != null && !isTypeOnlyStatement(stmt.declaration);
+  });
+}
+
+function isTypeOnlyStatement(stmt: AnyNode): boolean {
+  return isTypeOnlyNode(stmt) || stmt.declare === true || stmt.type === 'EmptyStatement';
+}
+
+/**
  * Whether the app-wide plan folds a prop that is read implicitly (`$name`,
  * `<name/>`, `use:name`, …).  The plan proved every such read sits in a branch it
  * deletes, but a variant renders differently: a chain inside an arm the variant
@@ -636,16 +663,25 @@ function foldsImplicitRead(child: FileModel, plan: ComponentPlan): boolean {
  * the child's app-wide constant-folded values PLUS this site's extra literals;
  * `setEnv` = the child's narrow sets MINUS any prop now
  * frozen by `env` (a frozen prop is a constant, no longer a set).
+ *
+ * A child with `...rest` keeps its frozen props declared, as one-value sets: without
+ * them, what a spread at the site still passes would land in `rest`.
  */
 function renderResidual(
   child: FileModel,
   plan: ComponentPlan,
   extra: Map<string, Literal>,
 ): string {
-  const env = new Map<string, Literal>(plan.constFold);
-  for (const [name, value] of extra) env.set(name, value);
-  const setEnv = new Map<string, Literal[]>();
-  for (const [name, set] of plan.narrow) if (!env.has(name)) setEnv.set(name, set);
+  const env = new Map(plan.constFold);
+  const setEnv = new Map(plan.narrow);
+  for (const [name, value] of extra) {
+    if (child.hasRestProp) {
+      setEnv.set(name, [value]);
+    } else {
+      env.set(name, value);
+      setEnv.delete(name);
+    }
+  }
 
   const s = new MagicString(child.code);
   shakeBody(child, env, setEnv, plan, s);

@@ -183,6 +183,14 @@ fn parse_radix_to_f64(digits: &str, radix: u32) -> f64 {
     }
 }
 
+impl Literal {
+    /// Whether the value has a source form that reads back as itself; `-0` prints as
+    /// `0`. Mirrors `isFoldableValue` in ir.ts.
+    pub(crate) fn is_foldable(&self) -> bool {
+        !matches!(self, Literal::Num(n) if *n == 0.0 && n.is_sign_negative())
+    }
+}
+
 /// JS `Number::toString` (radix 10, ECMA-262 §7.1.12.1). Deferred to `ryu-js`:
 /// `format!("{n}")` diverges from the spec at the fixed/exponential cutoffs
 /// (`1e21 -> "1e+21"`, `1e-7 -> "1e-7"`), which — because this feeds both the
