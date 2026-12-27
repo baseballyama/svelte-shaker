@@ -99,6 +99,8 @@ export interface AnyNode {
 
 export interface Root extends AnyNode {
   fragment: AnyNode;
+  /** The parsed `<svelte:options>`, which the modern AST lifts out of `fragment`. */
+  options?: unknown;
 }
 
 export function parseSvelte(code: string, filename: string): Root {

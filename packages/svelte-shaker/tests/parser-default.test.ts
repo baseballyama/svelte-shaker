@@ -122,7 +122,7 @@ describe('vite-plugin-svelte-shaker: parser follows the engine', () => {
   it.skipIf(!nativeAvailable)(
     'a bare shaker() on a tiny app uses the native engine — in-process rsvelte, no JS parser',
     async () => {
-      const code = await bundle([shaker({ entries: ['.'] })]);
+      const code = await bundle([shaker()]);
       // The native engine parses in process, so it never reaches for the JS-side rsvelte.
       expect(loadRsvelte).not.toHaveBeenCalled();
       expect(code).not.toMatch(IF_MACHINERY); // and it shook the dead branch
@@ -133,28 +133,28 @@ describe('vite-plugin-svelte-shaker: parser follows the engine', () => {
   it.skipIf(!nativeAvailable)(
     "engine: 'rust' uses the native engine — no JS parser loaded",
     async () => {
-      const code = await bundle([shaker({ entries: ['.'], engine: 'rust' })]);
+      const code = await bundle([shaker({ engine: 'rust' })]);
       expect(loadRsvelte).not.toHaveBeenCalled();
       expect(code).not.toMatch(IF_MACHINERY);
     },
   );
 
   it("engine: 'js' defaults to svelte/compiler — rsvelte is never loaded", async () => {
-    const code = await bundle([shaker({ entries: ['.'], engine: 'js' })]);
+    const code = await bundle([shaker({ engine: 'js' })]);
     expect(loadRsvelte).not.toHaveBeenCalled(); // JS engine -> svelte default, no rsvelte overhead
     expect(code).not.toMatch(IF_MACHINERY);
     expect(code).toContain('This is Sub Component');
   });
 
   it("parser: 'svelte' forces the native engine off and uses svelte/compiler", async () => {
-    const code = await bundle([shaker({ entries: ['.'], parser: 'svelte' })]);
+    const code = await bundle([shaker({ parser: 'svelte' })]);
     expect(loadRsvelte).not.toHaveBeenCalled();
     expect(code).not.toMatch(IF_MACHINERY);
     expect(code).toContain('This is Sub Component');
   });
 
   it("parser: 'rsvelte' forces the JS rsvelte parser on the JS engine", async () => {
-    const code = await bundle([shaker({ entries: ['.'], engine: 'js', parser: 'rsvelte' })]);
+    const code = await bundle([shaker({ engine: 'js', parser: 'rsvelte' })]);
     expect(loadRsvelte).toHaveBeenCalled(); // explicit parser overrides the engine default
     expect(code).not.toMatch(IF_MACHINERY);
   });
@@ -164,12 +164,10 @@ describe('vite-plugin-svelte-shaker: parser follows the engine', () => {
     // the JS engine instead would hide that the build lost its prebuilt binary, so it is
     // a hard error naming the way out (`engine: 'js'`, whose output is byte-identical).
     loadNative.mockReturnValue(null);
-    await expect(bundle([shaker({ entries: ['.'], engine: 'rust' })])).rejects.toThrow(
+    await expect(bundle([shaker({ engine: 'rust' })])).rejects.toThrow(
       /native Rust engine could not be loaded/,
     );
-    await expect(bundle([shaker({ entries: ['.'], engine: 'rust' })])).rejects.toThrow(
-      /engine: "js"/,
-    );
+    await expect(bundle([shaker({ engine: 'rust' })])).rejects.toThrow(/engine: "js"/);
   });
 
   it("engine: 'rust' with parser: 'svelte' is a contradiction, and says so", async () => {
@@ -177,9 +175,9 @@ describe('vite-plugin-svelte-shaker: parser follows the engine', () => {
     // engine and it always parses in-process with rsvelte, so it cannot honor
     // svelte/compiler. Silently dropping one of the two would apply a config the user
     // did not write, so this is rejected with a message naming the conflict.
-    await expect(
-      bundle([shaker({ entries: ['.'], engine: 'rust', parser: 'svelte' })]),
-    ).rejects.toThrow(/`parser: "svelte"` forces it off/);
+    await expect(bundle([shaker({ engine: 'rust', parser: 'svelte' })])).rejects.toThrow(
+      /`parser: "svelte"` forces it off/,
+    );
   });
 
   it("parser: 'rsvelte' throws when @rsvelte/compiler cannot be loaded, naming the opt-out", async () => {
@@ -187,17 +185,17 @@ describe('vite-plugin-svelte-shaker: parser follows the engine', () => {
     // the JS-side rsvelte parser, so a missing @rsvelte/compiler is a hard error there —
     // a silent swap to svelte/compiler would shake differently machine to machine.
     loadRsvelte.mockReturnValue(null);
-    await expect(
-      bundle([shaker({ entries: ['.'], engine: 'js', parser: 'rsvelte' })]),
-    ).rejects.toThrow(/@rsvelte\/compiler/);
-    await expect(
-      bundle([shaker({ entries: ['.'], engine: 'js', parser: 'rsvelte' })]),
-    ).rejects.toThrow(/parser: "svelte"/);
+    await expect(bundle([shaker({ engine: 'js', parser: 'rsvelte' })])).rejects.toThrow(
+      /@rsvelte\/compiler/,
+    );
+    await expect(bundle([shaker({ engine: 'js', parser: 'rsvelte' })])).rejects.toThrow(
+      /parser: "svelte"/,
+    );
   });
 
   it("parser: 'svelte' still works when @rsvelte/compiler is unavailable (it is the fallback)", async () => {
     loadRsvelte.mockReturnValue(null);
-    const code = await bundle([shaker({ entries: ['.'], parser: 'svelte' })]);
+    const code = await bundle([shaker({ parser: 'svelte' })]);
     expect(loadRsvelte).not.toHaveBeenCalled(); // opt-out never touches the rsvelte loader
     expect(code).not.toMatch(IF_MACHINERY);
   });

@@ -912,7 +912,7 @@ function collectEscapedComponents(
  * runtime expression (`Button as T` IS a value use of `Button`), and their own
  * type child is itself a `TSType*` node this prunes.
  */
-function isTypeOnlyNode(node: AnyNode): boolean {
+export function isTypeOnlyNode(node: AnyNode): boolean {
   return (
     typeof node.type === 'string' &&
     (node.type.startsWith('TSType') || node.type === 'TSInterfaceDeclaration')
@@ -924,7 +924,7 @@ function isTypeOnlyNode(node: AnyNode): boolean {
  * escape)?  Property keys, member names and import/export specifier slots are
  * not value reads; everything else conservatively counts as one.
  */
-function isValueUse(node: AnyNode, parent: AnyNode | null): boolean {
+export function isValueUse(node: AnyNode, parent: AnyNode | null): boolean {
   if (!parent) return false;
   if (parent.type === 'MemberExpression' && parent.property === node && !parent.computed)
     return false;

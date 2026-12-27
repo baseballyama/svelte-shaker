@@ -60,7 +60,7 @@ vi.mock('../src/native-engine', async (importOriginal) => {
     // A loadable-looking native engine, so the plugin enters the native branch...
     tryLoadNativeEngine: () => ({ ShakeSession: class {}, engineApiVersion: () => 4 }),
     // ...whose whole-program shake then throws, exercising the plugin's catch/degrade.
-    svelteShakerNativeWithMono: () => {
+    shakeInputNative: () => {
       throw new Error('simulated native crash');
     },
   };
@@ -95,7 +95,7 @@ describe('native runtime failure degrades to the JS engine', () => {
         rollupOptions: { input: join(APP, 'main.ts') },
       },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      plugins: [shaker({ entries: ['.'] }), svelte({ compilerOptions: { runes: true } })] as any,
+      plugins: [shaker(), svelte({ compilerOptions: { runes: true } })] as any,
     })) as Rollup.RollupOutput;
     const code = result.output.map((c) => ('code' in c ? c.code : '')).join('\n');
 

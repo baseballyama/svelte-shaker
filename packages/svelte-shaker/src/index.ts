@@ -2,15 +2,9 @@ import { analyze, analyzeInput } from './analyze.js';
 import { buildAnalyzeInput, type ReadFile, type Resolve } from './crawl.js';
 import { type Parse, type ParseCache } from './parse.js';
 import { transformAll } from './transform.js';
-import { transformAllWithMono } from './mono-rewrite.js';
-import {
-  monomorphize,
-  DEFAULT_MONO_OPTIONS,
-  type MonomorphizeOptions,
-  type MonomorphizeResult,
-  type OwnSize,
-} from './mono.js';
+import { DEFAULT_MONO_OPTIONS, type MonomorphizeOptions, type OwnSize } from './mono.js';
 import { shakeWithRevertCascade } from './revert-cascade.js';
+import { shakeAnalyzed, type ShakeResult, type VariantSpecifier } from './shake.js';
 import type { ComponentId } from './ir.js';
 
 export type {
@@ -69,21 +63,7 @@ async function analyzeWith(
   return analyzeInput(input, cache);
 }
 
-/** The full output of a shake including monomorphization specialization. */
-export interface ShakeResult {
-  /**
-   * Whole-program output: shaken source per `.svelte` file.  With monomorphization OFF this is
-   * byte-for-byte identical to {@link svelteShaker}; with monomorphization ON, owner files
-   * whose call sites were specialized have those sites rewritten to import a
-   * variant via `variantSpecifier(variantId)`.
-   */
-  files: Record<ComponentId, string>;
-  /** monomorphization specialized variants + call-site bindings (empty when monomorphization is off). */
-  mono: MonomorphizeResult;
-}
-
-/** Build the module specifier a rewritten call site imports a variant from. */
-export type VariantSpecifier = (variantId: string) => string;
+export type { ShakeResult, VariantSpecifier };
 
 /**
  * Whole-program shake WITH optional monomorphization (docs §3 "monomorphization").
@@ -106,32 +86,5 @@ export async function svelteShakerWithMono(
   ownSize?: OwnSize,
 ): Promise<ShakeResult> {
   const { models, plans } = await analyzeWith(entries, resolve, readFile, parse, escaped);
-  // The cascade may re-run the transform with force-bailed plans, so recompute
-  // monomorphization inside it: a bailed component must not be specialized either.
-  // `lastResult` captures the mono result of the final (converged or no-op) pass.
-  // On the no-op fallback the emitted owner files are the untouched originals —
-  // they import no variant — so any variants `lastResult` still lists are simply
-  // never requested.
-  let lastResult!: MonomorphizeResult;
-  const files = shakeWithRevertCascade(models, plans, (p) => {
-    // Thread the shake entries through so the net-win gate can compute module
-    // reachability from them (docs §3 monomorphization, §13.2).
-    lastResult = monomorphize(models, p, mono, entries, ownSize);
-    // With no bindings the wired pass and the base pass are identical, so reuse
-    // the plain transform to keep the default path byte-for-byte unchanged.
-    return lastResult.bindings.length === 0
-      ? transformAll(models, p)
-      : transformAllWithMono(
-          models,
-          p,
-          lastResult.bindings.map((b) => ({
-            owner: b.owner,
-            node: b.node,
-            variantId: b.variantId,
-            foldedProps: b.foldedProps,
-          })),
-          variantSpecifier,
-        );
-  });
-  return { files, mono: lastResult };
+  return shakeAnalyzed(models, plans, entries, mono, variantSpecifier, ownSize);
 }

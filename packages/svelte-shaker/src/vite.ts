@@ -1,24 +1,33 @@
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { compile } from 'svelte/compiler';
-import type { Plugin } from 'vite';
-import { svelteShaker, svelteShakerWithMono, type Parse, type Resolve } from './index.js';
-import { DevShaker, type DevMode } from './engine.js';
-import { collectSvelteFiles, fsResolve } from './scan.js';
+import type { Environment, Plugin, ResolvedConfig, Rollup, ViteBuilder } from 'vite';
+import { analyzeInput } from './analyze.js';
 import {
-  computeEscapedComponents,
-  isScannableModule,
-  type EscapeScanResult,
-} from './escape-scan.js';
-import { compileDevOnly } from './dev-only.js';
-import { compileExclude, excludeNothing, type ExcludeFilter } from './exclude.js';
-
-// Re-export so a user can extend the default dev-only list: `devOnly: [...DEFAULT_DEV_ONLY, '…']`.
-export { DEFAULT_DEV_ONLY } from './dev-only.js';
-import { DEFAULT_MONO_OPTIONS, type MonomorphizeOptions, type OwnSize } from './mono.js';
-import { tryLoadRsvelteParser, tryLoadRsvelteOwnSize } from './rsvelte-parse.js';
-import { svelteShakerNativeWithMono, tryLoadNativeEngine } from './native-engine.js';
-import type { ComponentId } from './ir.js';
+  captureModules,
+  liveModuleIds,
+  mentionsHydration,
+  strayVariantImports,
+  withLiveness,
+} from './capture.js';
+import { partitionPreserve } from './escape-scan.js';
+import type { CapturedEnvironment, CapturedModule, ModuleId } from './graph.js';
+import type { AnalyzeInput, ComponentId } from './ir.js';
+import { graphRegressions, linkGraph } from './link.js';
+import { DEFAULT_MONO_OPTIONS, type MonomorphizeOptions } from './mono.js';
+import { shakeInputNative, tryLoadNativeEngine } from './native-engine.js';
+import type { Parse, ParseCache } from './parse.js';
+import {
+  CAPTURE_FILE_ENV,
+  finishCapture,
+  onBuildEnd,
+  rehearseInChild,
+  rehearseInProcess,
+  RehearsalComplete,
+  serializeInlineConfig,
+  type RehearsalTarget,
+} from './rehearsal.js';
+import { tryLoadRsvelteOwnSize, tryLoadRsvelteParser } from './rsvelte-parse.js';
+import { shakeAnalyzed } from './shake.js';
 
 /**
  * Options for the {@link shaker} plugin.  The set below is exhaustive: any other
@@ -27,101 +36,14 @@ import type { ComponentId } from './ir.js';
  */
 export interface ShakerOptions {
   /**
-   * Directories (relative to the Vite root) the component crawl STARTS from —
-   * the same semantics as SvelteKit's `config.kit.prerender.entries`: you list
-   * the roots, and everything reachable from them is pulled in by following the
-   * import graph.  Defaults to the Vite root itself.  No glob: each entry is a
-   * directory (or a single component file), matched on a plain path-prefix basis.
+   * Components whose prop interface is left as written: a Vite-root-relative or absolute
+   * path to a component file or a directory, matched as a plain path prefix.
    *
-   * This is NOT an include filter, and it does not bound what gets rewritten: a
-   * library component in `node_modules` is never under an entry root, yet it is
-   * still crawled and shaken, because a component that IS under one imports it.
-   *
-   * The soundness contract runs the other way.  Every `.svelte` file found is
-   * treated as a call-site source, so the union of these roots must cover EVERY
-   * call site in the app (docs/ARCHITECTURE.md §4.2).  Narrowing `entries` to a
-   * subset of the app does not shake less — it hides call sites, and a prop the
-   * shaker cannot see being passed is folded away.
-   */
-  entries?: string[];
-  /**
-   * Components whose PROP INTERFACE must be left exactly as written, because they
-   * have a consumer the shake cannot see (docs/ARCHITECTURE.md §4.2).  Each entry
-   * is a Vite-root-relative or absolute path naming EITHER a component file or a
-   * directory of them — the same "directory or file prefix" basis as
-   * {@link entries}, no glob.
-   *
-   * What is preserved is the prop interface, NOT the component's presence in the
-   * bundle: this is unrelated to Rollup/Vite's `external`, and it never keeps a
-   * file out of the bundle or out of the analysis.
-   *
-   * Reach for it when a consumer lives outside the `.svelte` graph and the shaker
-   * cannot observe that call site: a `mount()` behind a NON-literal dynamic
-   * `import(expr)`, or a module outside the {@link entries} roots.  Consumers
-   * reached by a static `.ts`/`.js` import are already found by the non-`.svelte`
-   * module scan, so those need no entry here.
-   *
-   * A-semantics — listing a component does NOT exclude it from the scan: the file
-   * stays fully in the analysis (its own `<Child/>` call sites keep counting toward
-   * its children's profiles), and only the component ITSELF has its prop folding /
-   * never-passed reporting turned off.  It is not a way to make the shaker ignore
-   * a file.
-   *
-   * Over-listing errs SAFE, the opposite of {@link entries}: a component preserved
-   * without needing it is merely shaken less, never wrongly.
+   * The shaker sees every module of the build, so no component needs this to be shaken
+   * correctly.  It is an escape hatch, for keeping a component intact while you find out
+   * whether a problem comes from the shaker.  Over-listing is always safe.
    */
   preserve?: string[];
-  /**
-   * Glob patterns naming files that are DEV-ONLY — they never ship in the production
-   * bundle (colocated tests, mocks, Storybook stories), so their call sites must not
-   * count toward the shake.  A matched file stops counting as a component consumer in
-   * BOTH directory scans (the `.svelte` seed scan and the non-`.svelte` escape scan);
-   * patterns are matched with `picomatch` against the posix-normalized path relative
-   * to the Vite root.  Defaults to {@link DEFAULT_DEV_ONLY}.
-   *
-   * List ONLY files that never ship: the option declares a property of the files,
-   * which is exactly the soundness contract that makes discounting them safe.  A
-   * matched file is NOT excluded from the shake — a dev-only `.svelte` file the app
-   * actually imports is still crawled and shaken through the normal import graph, so
-   * its genuine app call sites still count.  This only removes it as a SEED / ESCAPE
-   * source; it cannot un-cover reachable app code.
-   *
-   * The failure mode to avoid: a matched file's call sites simply STOP COUNTING.  So
-   * if a file that really ships matches a pattern — a `+page.svelte` under a route
-   * dir named `__tests__`, a `foo.test.utils.ts` that mounts a component — the
-   * distinct prop values it passes no longer block a fold, exactly as if you had left
-   * it out of {@link entries}.  That is why the defaults are narrow, convention-based
-   * patterns rather than an open glob (see docs/ARCHITECTURE.md §8.1.1).  It is
-   * unrelated to {@link preserve}: that keeps a shipping component's props as written;
-   * this declares that a file is not part of the production graph at all.
-   *
-   * Passing `devOnly` REPLACES the default rather than adding to it (predictable
-   * semantics); extend it with `[...DEFAULT_DEV_ONLY, '…']`, and pass `devOnly: []` to
-   * count every file (the pre-`devOnly` behavior).
-   */
-  devOnly?: string[];
-  /**
-   * Build-output directories the scans must NOT walk (docs/ARCHITECTURE.md §8.1.1) —
-   * a compiled/generated tree that is not source: a SvelteKit adapter's `build/`,
-   * a `dist/`, any prior build artifact.  Each entry is a Vite-root-relative or
-   * absolute path naming a directory, matched on a plain path-prefix basis — the
-   * same "directory prefix" basis as {@link entries}, no glob.
-   *
-   * The resolved Vite `build.outDir` is ALWAYS excluded automatically (it is the
-   * destination this build overwrites, so it can hold no source the app depends
-   * on); this option is for output dirs the plugin cannot infer — most importantly
-   * a SvelteKit adapter's `build/`, which sits outside `build.outDir`. Excluding it
-   * skips parsing megabytes of minified output the escape scan would otherwise read
-   * (issue: adapter-static `build/` dominated the crawl).
-   *
-   * Distinct from {@link devOnly}: `devOnly` marks non-shipping SOURCE files (tests,
-   * stories) by glob; `exclude` prunes whole generated-OUTPUT directories that are
-   * not source at all. Like {@link entries}, over-listing errs UNSAFE — a pruned
-   * directory's call sites stop counting, exactly as if it were outside the crawl —
-   * so name ONLY generated output, never source. That is why there is no default
-   * beyond the always-safe `build.outDir`.
-   */
-  exclude?: string[];
   /**
    * Per-call-site monomorphization tuning (docs §13.2).  Monomorphization is ON
    * by default because it is bail-safe and never bloats (the measured net-win
@@ -150,18 +72,6 @@ export interface ShakerOptions {
    * only affects speed, never what is shaken.
    */
   engine?: 'auto' | 'js' | 'rust';
-  /**
-   * Whether to shake in `vite dev` too (docs/RUST-MIGRATION.md §3 M2,
-   * ARCHITECTURE §6.2).  Default `false` — dev is a pass-through, which is always
-   * correct and keeps HMR simple.  Opt in to incremental dev shaking with:
-   *  - `'incremental'` — re-parses only changed files, re-runs the whole-program
-   *    fixpoint over a long-lived {@link DevShaker} (fast, the intended mode);
-   *  - `'coarse'` — re-analyzes the whole program on every change (the slow but
-   *    trivially-correct safety valve).
-   * Monomorphization is NOT applied in dev (unused-prop fold / constant fold /
-   * value-set narrowing only — docs §5 risks).
-   */
-  dev?: false | DevMode;
   /**
    * How the JS engine parses `.svelte`.  Does NOT apply to the native engine, which
    * always parses with rsvelte IN PROCESS (there is no JS-side parse to pick).
@@ -284,9 +194,6 @@ function reportSizes(
   }
 }
 
-/** Query flag a specialized-variant `.svelte` request carries (see below). */
-const VARIANT_QUERY = 'shaker_variant';
-
 /**
  * Resolve the {@link MonomorphizeOptions} from the public option surface.
  * Monomorphization is ON by default (it is bail-safe and never bloats); it is
@@ -299,25 +206,22 @@ function resolveMono(options: ShakerOptions): MonomorphizeOptions {
   return { ...DEFAULT_MONO_OPTIONS, enabled: true, ...overrides };
 }
 
+const PLUGIN_NAME = 'vite-plugin-svelte-shaker';
+
+const messageOf = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
 /**
- * Options renamed in the pre-1.0 cleanup: stale key -> what to write instead and
- * why the old name described the wrong thing.  Both renames dropped a name the
- * ecosystem had already spent on a DIFFERENT meaning, so the message has to say
- * more than "renamed" — a user who reaches for the old key is usually carrying
- * the old key's ecosystem meaning with it.
+ * Options that no longer exist: stale key -> what to do instead.  The message carries the
+ * migration, because a user who still sets one believes it applies.
  */
-const RENAMED_OPTIONS: Record<string, string> = {
-  include:
-    'the "include" option was renamed to "entries": rename `include:` to `entries:`. It was ' +
-    'never a file filter — it lists the directories the component crawl STARTS from, and ' +
-    'everything reachable from them (including library components under node_modules) is ' +
-    'shaken whether or not it sits under one.',
-  external:
-    'the "external" option was renamed to "preserve": rename `external:` to `preserve:`. It ' +
-    'has nothing to do with Rollup/Vite `external` — it never keeps a file out of the bundle. ' +
-    'It names components whose prop interface must be left as written because a consumer the ' +
-    'shaker cannot see (a non-literal dynamic `import(expr)`, a module outside `entries`) ' +
-    'passes props to them.',
+const REMOVED_OPTIONS: Record<string, string> = {
+  include: 'the shaker now sees every module of the build, so there is nothing to list',
+  entries: 'the shaker now sees every module of the build, so there is nothing to list',
+  devOnly: 'a file the build does not import, such as a test, is no longer considered',
+  exclude: 'the shaker no longer scans directories, so there is no output to skip',
+  external: 'use "preserve" to keep a component\'s props as written',
+  dev: 'the shaker only runs in `vite build`; use `vite preview` to check the shaken app',
 };
 
 /**
@@ -327,564 +231,572 @@ const RENAMED_OPTIONS: Record<string, string> = {
  * rejecting a valid config.
  */
 const KNOWN_OPTIONS = {
-  entries: true,
   preserve: true,
-  devOnly: true,
-  exclude: true,
   monomorphize: true,
   engine: true,
-  dev: true,
   parser: true,
   verbose: true,
 } satisfies Record<keyof ShakerOptions, true>;
 
 /**
- * Reject anything that is not an option we act on.  A Vite config is external
- * input, so this is a boundary check, not a courtesy: an ignored key still
- * builds, but what the user configured quietly does not apply — `entries` falls
- * back to the Vite root, `preserve` to an empty set, and that last one ships an
- * over-shaken component.
- *
- * A typo (`preserv:`) fails in exactly that way, which is why unknown keys are
- * rejected on the same footing as the pre-rename keys ({@link RENAMED_OPTIONS})
- * rather than only the ones we happen to have a migration note for.  TypeScript's
- * excess-property check only fires on an object literal written inline, so a
- * config built up in a variable — or any JS config — reaches us unguarded.
+ * Reject anything that is not an option we act on.  A Vite config is external input, and
+ * an ignored key still builds while what the user configured quietly does not apply: a
+ * misspelled `preserve` would shake the component it was meant to protect.
  */
 function assertValidOptions(options: ShakerOptions): void {
   for (const key of Object.keys(options)) {
-    if (Object.hasOwn(RENAMED_OPTIONS, key))
-      throw new Error(`[vite-plugin-svelte-shaker] ${RENAMED_OPTIONS[key]}`);
+    if (Object.hasOwn(REMOVED_OPTIONS, key))
+      throw new Error(
+        `[${PLUGIN_NAME}] the "${key}" option was removed: ${REMOVED_OPTIONS[key]}. ` +
+          `Delete it from the plugin options.`,
+      );
     if (!Object.hasOwn(KNOWN_OPTIONS, key))
       throw new Error(
-        `[vite-plugin-svelte-shaker] unknown option "${key}". Valid options are: ` +
+        `[${PLUGIN_NAME}] unknown option "${key}". Valid options are: ` +
           `${Object.keys(KNOWN_OPTIONS).join(', ')}. Check the spelling — an option we ` +
           `do not read is an option that does not apply.`,
       );
   }
 }
 
+/** The part of vite-plugin-svelte's plugin API that decides what is a component. */
+interface SvelteApi {
+  filter: { id: { include: (string | RegExp)[]; exclude: (string | RegExp)[] } };
+  idParser: (id: ModuleId, ssr: boolean) => { raw?: boolean } | undefined;
+}
+
+const SVELTE_PLUGIN = 'vite-plugin-svelte';
+const SVELTE_CONFIG_PLUGIN = `${SVELTE_PLUGIN}:config`;
+const SVELTE_COMPILE_PLUGIN = `${SVELTE_PLUGIN}:compile`;
+const KIT_COMPILE_PLUGIN = 'vite-plugin-sveltekit-compile';
+const KIT_ADAPTER_PLUGIN = 'vite-plugin-sveltekit-adapter';
+
 /**
- * Source-level Svelte tree-shaking as a Vite plugin (docs/ARCHITECTURE.md §6).
+ * Our `transform` must be the last thing that touches a component before the compiler:
+ * earlier, a preprocessor could still add a call site we never see; later, there is no
+ * Svelte source left.  Vite orders same-phase plugins as the user listed them, so verify
+ * that instead of trusting it.
+ */
+function requireSvelteApi(config: ResolvedConfig): SvelteApi {
+  const names = config.plugins.map((p) => p.name);
+  const compileAt = names.indexOf(SVELTE_COMPILE_PLUGIN);
+  const api = config.plugins.find((p) => p.name === SVELTE_CONFIG_PLUGIN)?.api as
+    | SvelteApi
+    | undefined;
+  if (compileAt === -1 || typeof api?.idParser !== 'function') {
+    throw new Error(
+      `[${PLUGIN_NAME}] needs @sveltejs/vite-plugin-svelte 7 or later (directly or through ` +
+        `sveltekit()) in the same Vite config.`,
+    );
+  }
+  const between = config.plugins
+    .slice(names.indexOf(PLUGIN_NAME) + 1, compileAt)
+    .filter((p) => !p.name.startsWith(SVELTE_PLUGIN) && transformsInNormalOrder(p))
+    .map((p) => p.name);
+  if (names.indexOf(PLUGIN_NAME) > compileAt || between.length > 0) {
+    throw new Error(
+      `[${PLUGIN_NAME}] must come immediately before svelte() / sveltekit() in \`plugins\`` +
+        (between.length > 0
+          ? `: ${between.join(', ')} could still change a component after the shaker read it.`
+          : '.'),
+    );
+  }
+  return api;
+}
+
+function transformsInNormalOrder(plugin: Plugin): boolean {
+  const hook = plugin.transform;
+  return hook !== undefined && (typeof hook === 'function' || hook.order == null);
+}
+
+/** A plugin other than ours decides which environments are built, and how. */
+function hasForeignBuildApp(config: ResolvedConfig): boolean {
+  return config.plugins.some((p) => p.buildApp !== undefined && p.name !== PLUGIN_NAME);
+}
+
+/**
+ * A SvelteKit app where no page ships JavaScript has no client build to stop the
+ * rehearsal at, so stop it where the adapter would run: SvelteKit 3 has a plugin for
+ * that, SvelteKit 2 adapts in its `closeBundle`.
+ */
+function finishBeforeAdapter(config: ResolvedConfig, finish: () => never): void {
+  const find = (name: string): Plugin | undefined => config.plugins.find((p) => p.name === name);
+  const adapter = find(KIT_ADAPTER_PLUGIN);
+  if (adapter) adapter.buildApp = { order: 'post', handler: async () => finish() };
+  else {
+    const compiler = find(KIT_COMPILE_PLUGIN);
+    if (compiler) compiler.closeBundle = { sequential: true, handler: () => finish() };
+  }
+}
+
+/** The part of the `transform` hook's context we use. */
+interface TransformContext {
+  environment: Environment;
+  error: (message: string) => never;
+}
+
+/**
+ * Real shaken→original mappings are a later engine milestone (docs/RUST-MIGRATION.md).
+ * `{ mappings: '' }` is Rollup's explicit "no map declared"; leaving `map` out would
+ * raise SOURCEMAP_BROKEN.
+ */
+function replaceSource(code: string): { code: string; map: { mappings: '' } } {
+  return { code, map: { mappings: '' } };
+}
+
+/** What vite-plugin-svelte records about a component it compiled with a `<style>`. */
+interface SvelteMeta {
+  css: { code: string; map?: Rollup.ExistingRawSourceMap; hasGlobal?: boolean };
+}
+
+/** A variant's stylesheet, loaded the way vite-plugin-svelte loads a component's. */
+function loadStyle(owner: ModuleId, { css }: SvelteMeta): Rollup.LoadResult {
+  return {
+    code: css.code,
+    map: css.map ?? null,
+    moduleType: 'css',
+    // Lets Vite drop scoped styles together with a component that is tree-shaken.
+    ...(css.hasGlobal === false && { meta: { vite: { cssScopeTo: [owner, 'default'] } } }),
+  };
+}
+
+/** The shake decision for a whole app, shared by the builds of all its environments. */
+interface ShakePlan {
+  /** Shaken source per component the shake changed. */
+  changed: Map<ModuleId, string>;
+  /** Specialized component source by variant module id. */
+  variants: Map<ModuleId, string>;
+  /** The component each variant was made from, by module id. */
+  originals: Map<ModuleId, ModuleId>;
+  /** Variant module id by the specifier the engine wrote. */
+  variantIds: Map<string, ModuleId>;
+}
+
+/** One app build, from the rehearsal to the last environment's bundle.  Plugin instances
+ * of nested builds (SvelteKit 2 builds the client from inside the server build) join it. */
+interface Session {
+  mode: 'capture' | 'apply';
+  /** The only environment this session decides for; `null` for the whole app. */
+  environment: string | null;
+  /** What the rehearsal saw. */
+  environments: CapturedEnvironment[];
+  /** `null`: this build is not shaken. */
+  plan: ShakePlan | null;
+  /** Environments whose real build is over; building one again is a new app build. */
+  closed: Set<string>;
+}
+
+/** Kept on `globalThis`: a nested build loads the config, and this module, anew. */
+const sessions: Map<string, Session> = ((
+  globalThis as { [key: symbol]: Map<string, Session> | undefined }
+)[Symbol.for('svelte-shaker.sessions')] ??= new Map());
+
+/** `<component id>?shaker_variant=<n>`: a specialized copy of a component. */
+const VARIANT_QUERY = 'shaker_variant';
+const VARIANT_ID = new RegExp(`^(.*)([?&])${VARIANT_QUERY}=(\\d+)$`, 's');
+
+/** How vite-plugin-svelte names the stylesheet a compiled component imports. */
+const STYLE_QUERY = 'svelte&type=style&lang.css';
+const STYLE_ID = new RegExp(`^(.*)[?&]${STYLE_QUERY.replace('.', '\\.')}$`, 's');
+
+/** The specifier the engine writes into a call site, given its `<id>::v<n>` variant id. */
+function variantSpecifier(variantId: string): string {
+  const at = variantId.lastIndexOf('::v');
+  return `${variantId.slice(0, at)}?${VARIANT_QUERY}=${variantId.slice(at + 3)}`;
+}
+
+/** That specifier as a module id: the engine's component id replaced by the bundler's. */
+function variantModuleId(specifier: string, moduleIds: Map<ComponentId, ModuleId>): ModuleId {
+  const [, component, , n] = VARIANT_ID.exec(specifier)!;
+  const id = moduleIds.get(component!)!;
+  return `${id}${id.includes('?') ? '&' : '?'}${VARIANT_QUERY}=${n}`;
+}
+
+/**
+ * Source-level Svelte tree-shaking as a Vite plugin (docs/REARCHITECTURE.md §4).
  *
- * Build-only by default: dev is a pass-through unless `dev` is set (§6.2), so
- * `apply` returns true in build always and in serve only when opted in.  When
- * `dev` is enabled, `configureServer` drives a long-lived incremental
- * {@link DevShaker} and `handleHotUpdate` widens the HMR boundary to the children
- * whose residual changed (docs/RUST-MIGRATION.md §3 M2).  `enforce: 'pre'` runs
- * us before `@sveltejs/vite-plugin-svelte` in both modes, so we hand it
- * already-slimmed `.svelte` source and stay decoupled from Svelte's codegen.
- *
- * Monomorphization wiring: a specialized variant is exposed as a request
- * for the ORIGINAL child file with a `?shaker_variant=<id>` query.  Keeping the
- * real `.svelte` path means the variant's own relative imports (`./Icon.svelte`)
- * resolve exactly as they would in the unspecialized child, and vite-plugin-svelte
- * still compiles it as a normal component; our `transform` swaps in the variant
- * residual for that id.  Two call sites with byte-identical residuals share one
- * variant id (dedup), so they share one compiled module.
+ * The build runs twice.  A rehearsal records the graph the user's own pipeline produces,
+ * every plugin's effect included; the engine decides on that; the real build then swaps
+ * in the shaken sources and checks that it is building the same graph.  When it is not,
+ * the decision may be wrong, so the build fails rather than ship it.
  */
 export function shaker(options: ShakerOptions = {}): Plugin {
   assertValidOptions(options);
   const mono = resolveMono(options);
-  let shaken: Record<ComponentId, string> = {};
-  /** Variant request id (`<childPath>?shaker_variant=<n>`) -> residual source. */
-  let variantSources = new Map<string, string>();
-  let root = process.cwd();
-  // Build-output dirs pruned from both scans (docs §8.1.1): the resolved
-  // `build.outDir` (when safe) plus the user's `exclude`.  Compiled in
-  // `configResolved` (which always runs before `buildStart`/`configureServer`, the
-  // only readers), once `build.outDir` and the real `root` are known — so this
-  // initializer is a placeholder that is always overwritten before use.
-  let exclude: ExcludeFilter = excludeNothing;
-  // Vite's logger, captured in `configResolved`; until then fall back to console
-  // so the size report still surfaces if `buildStart` somehow runs first.
-  let log: (msg: string) => void = (msg) => console.info(`[svelte-shaker] ${msg}`);
-  let warn: (msg: string) => void = (msg) => console.warn(`[svelte-shaker] ${msg}`);
+  const captureFile = process.env[CAPTURE_FILE_ENV];
+  let config: ResolvedConfig;
+  let svelteApi: SvelteApi;
+  let session: Session | undefined;
+  /** Per environment: component sources as the compiler would receive them. */
+  const received = new Map<string, Map<ModuleId, string>>();
+  /** Per environment: the graph captured by `buildEnd`, awaiting its live modules. */
+  const pending = new Map<string, CapturedModule[]>();
 
-  // Surface the escape scan's diagnostics (docs §4.2) as build warnings: modules the
-  // scan could not parse (a component mounted from one is left unpreserved — a real
-  // soundness hole), and `preserve` entries that matched no component (a typo leaves
-  // the intended component unpreserved).  Both are actionable and name the offenders,
-  // but never fail the build — the shake is still emitted.
-  const reportEscapeDiagnostics = (result: EscapeScanResult): void => {
-    if (result.unscannable.length > 0) {
-      warn(
-        `could not parse ${result.unscannable.length} non-\`.svelte\` module(s), so any ` +
-          `component mounted from one of them is invisible to the shake and may be ` +
-          `over-shaken (props it is really passed folded away). If any of these mounts a ` +
-          `component, list that component in the \`preserve\` option to keep its props:\n` +
-          result.unscannable.map((f) => `  - ${path.relative(root, f) || f}`).join('\n'),
-      );
-    }
-    if (result.unmatchedPreserve.length > 0) {
-      warn(
-        `\`preserve\` matched no component for ${result.unmatchedPreserve.length} entr` +
-          `${result.unmatchedPreserve.length === 1 ? 'y' : 'ies'} (check the path, and that a ` +
-          `file entry keeps its \`.svelte\` extension); the intended component is NOT ` +
-          `preserved, so its props can still be folded:\n` +
-          result.unmatchedPreserve.map((e) => `  - ${e}`).join('\n'),
-      );
-    }
+  const log = (msg: string): void => config.logger.info(`[svelte-shaker] ${msg}`);
+  const warn = (msg: string): void => config.logger.warn(`[svelte-shaker] ${msg}`);
+  const sessionKey = (): string => JSON.stringify([config.root, options]);
+  const isKit = (): boolean => config.plugins.some((p) => p.name === KIT_COMPILE_PLUGIN);
+  const openSession = (environment: string | null): Session => {
+    const opened: Session = {
+      mode: 'capture',
+      environment,
+      environments: [],
+      plan: null,
+      closed: new Set(),
+    };
+    sessions.set(sessionKey(), opened);
+    return opened;
   };
 
-  // Dev (serve) shaking is opt-in (docs §6.2); `null` keeps dev a pass-through.
-  const devMode: DevMode | null =
-    options.dev === 'coarse' || options.dev === 'incremental' ? options.dev : null;
-  /** The long-lived incremental engine, created in `configureServer` (serve only). */
-  let devShaker: DevShaker | null = null;
-
-  // The JS engine's parser, resolved ONCE and lazily (so `@rsvelte/compiler` is only
-  // loaded when a parse actually needs it).  `undefined` means svelte/compiler, which
-  // is the default: on the JS engine rsvelte's parse is pure overhead (~2x slower
-  // here) with no downstream benefit.  The two parsers are differentially tested to
-  // produce byte-identical output, so this is speed-only.  The native engine never
-  // asks — it always parses in-process with rsvelte.
-  //
-  // With an explicit `parser: 'rsvelte'` that `@rsvelte/compiler` can't satisfy the
-  // plugin THROWS rather than silently swapping to svelte/compiler — a silent swap
-  // would make the same source shake on one machine and not another.
-  // Memoized because `vite build --watch` reuses this plugin instance across rebuilds;
-  // `resolvedParse` holding `undefined` is a legitimate resolved value, so the
-  // `parseResolved` flag (not a null check) is what marks the slot filled.
-  let parseResolved = false;
-  let resolvedParse: Parse | undefined;
+  // The JS engine's parser, resolved lazily so `@rsvelte/compiler` is only loaded when a
+  // parse needs it; `undefined` means svelte/compiler.  An explicit request that cannot be
+  // met throws: a silent swap would shake the same source differently per machine.
   const getParse = (): Parse | undefined => {
-    if (parseResolved) return resolvedParse;
-    if (options.parser === 'rsvelte') {
-      resolvedParse = tryLoadRsvelteParser() ?? undefined;
-      if (!resolvedParse)
-        throw new Error(
-          '[vite-plugin-svelte-shaker] the "rsvelte" parser could not load its ' +
-            'bundled dependency `@rsvelte/compiler` (a broken install, or an environment that ' +
-            'can\'t instantiate it). Reinstall dependencies, or set `parser: "svelte"` ' +
-            'to use svelte/compiler (the fallback parser).',
-        );
+    if (options.parser !== 'rsvelte') return undefined;
+    const parse = tryLoadRsvelteParser();
+    if (!parse)
+      throw new Error(
+        `[${PLUGIN_NAME}] the "rsvelte" parser could not load its ` +
+          'bundled dependency `@rsvelte/compiler` (a broken install, or an environment that ' +
+          'can\'t instantiate it). Reinstall dependencies, or set `parser: "svelte"` ' +
+          'to use svelte/compiler (the fallback parser).',
+      );
+    return parse;
+  };
+
+  /** Run the engine over a linked program: native when available, else JS. */
+  const runEngine = (
+    input: AnalyzeInput,
+  ): { files: Record<ComponentId, string>; variants: Map<string, string> } => {
+    const choice = options.engine ?? 'auto';
+    // `parser: 'svelte'` asks for svelte/compiler, which the native engine (always
+    // in-process rsvelte) cannot honor.
+    const nativeAllowed = options.parser !== 'svelte';
+    const native = choice !== 'js' && nativeAllowed ? tryLoadNativeEngine() : null;
+    if (!native && choice === 'rust') {
+      throw new Error(
+        `[${PLUGIN_NAME}] engine: "rust" was requested but the native Rust ` +
+          'engine could not be loaded' +
+          (nativeAllowed
+            ? ' (no prebuilt binary for this platform, or a compatibility mismatch)'
+            : ' because `parser: "svelte"` forces it off — the native engine always ' +
+              'parses in-process with rsvelte') +
+          '. Remove the option (or use engine: "js") to use the JS engine, whose output ' +
+          'is byte-identical.',
+      );
     }
-    parseResolved = true;
-    return resolvedParse;
-  };
-
-  /** The module specifier the rewritten owner imports a given variant from. */
-  const variantSpecifier = (variantId: string): string => {
-    // `variantId` is `<childPath>::v<n>`; turn it into a query request on the
-    // real child path so relative imports inside the residual still resolve.
-    const sep = variantId.lastIndexOf('::v');
-    const childPath = variantId.slice(0, sep);
-    const n = variantId.slice(sep + 3);
-    return `${childPath}?${VARIANT_QUERY}=${n}`;
-  };
-
-  return {
-    name: 'vite-plugin-svelte-shaker',
-    enforce: 'pre',
-    // Build always; dev (serve) only when opted in via `dev` (docs §6.2).
-    apply(_config, env) {
-      return devMode != null || env.command === 'build';
-    },
-
-    configResolved(config) {
-      root = config.root;
-      log = (msg) => config.logger.info(`[svelte-shaker] ${msg}`);
-      warn = (msg) => config.logger.warn(`[svelte-shaker] ${msg}`);
-      // Prune the resolved `build.outDir` (the destination this build overwrites —
-      // normally it can hold no source the app depends on) plus any user-declared
-      // `exclude` (an adapter's `build/`, a `dist/`).  docs §8.1.1.
-      //
-      // But a misconfigured `outDir` that is the crawl root itself or an ANCESTOR
-      // of an entry dir (e.g. `outDir: '.'`) would prune real source — a silent
-      // over-shake.  Sound-first: in that case skip the automatic `outDir`
-      // exclusion and warn, keeping only what the user explicitly listed.
-      const outDir = path.resolve(root, config.build.outDir);
-      const entryDirs = (options.entries ?? ['.']).map((p) => path.resolve(root, p));
-      const outDirCoversSource = entryDirs.some(
-        (d) => d === outDir || d.startsWith(outDir + path.sep),
-      );
-      if (outDirCoversSource) {
+    if (native) {
+      try {
+        return shakeInputNative(native, input, mono);
+      } catch (error) {
         warn(
-          `build.outDir (${path.relative(root, outDir) || '.'}) is the crawl root or ` +
-            `contains an entry directory, so excluding it would prune source; skipping the ` +
-            `automatic build-output exclusion. Set an outDir outside your source, or list the ` +
-            `real output dir in the \`exclude\` option.`,
+          `the native engine failed at runtime (${messageOf(error)}); ` +
+            `falling back to the JS engine for this build`,
         );
       }
-      const autoExclude = outDirCoversSource ? [] : [outDir];
-      exclude = compileExclude(root, [...autoExclude, ...(options.exclude ?? [])]);
-    },
+    }
+    const parse = getParse();
+    const cache: ParseCache = new Map();
+    if (parse)
+      for (const { id, code } of input.files) cache.set(id, { code, ast: parse(code, id) });
+    const { models, plans } = analyzeInput(input, cache);
+    const result = shakeAnalyzed(
+      models,
+      plans,
+      input.entries,
+      mono,
+      variantSpecifier,
+      tryLoadRsvelteOwnSize() ?? (() => null),
+    );
+    const variants = new Map<string, string>();
+    for (const v of result.mono.variants.values()) variants.set(variantSpecifier(v.id), v.code);
+    return { files: result.files, variants };
+  };
 
-    // Dev (serve): drive the long-lived incremental engine instead of the
-    // one-shot build crawl.  `configureServer` runs before `buildStart`, so
-    // setting `devShaker` here makes `buildStart` skip the build path (docs §3 M2).
-    async configureServer(server) {
-      if (!devMode) return;
-      const dirs = (options.entries ?? ['.']).map((p) => path.resolve(root, p));
-      // One dev-only predicate for the whole dev session, compiled against the Vite
-      // root so custom patterns are root-relative regardless of which entry dir a
-      // file sits under.  Fed to both scans and the watch guards below (docs §8.1.1).
-      const isDevOnly = compileDevOnly(root, options.devOnly);
-      // The engine's entry components, collected from the entry DIRS: `entries`
-      // names the roots to crawl from, these are the `.svelte` files under them.
-      // Dedup: nested entries (`['src', 'src/lib']`) would otherwise collect a
-      // `.svelte` under both.  A Set keeps each file once, in first-seen order.
-      const entryComponents = [
-        ...new Set(dirs.flatMap((d) => collectSvelteFiles(d, isDevOnly, exclude))),
-      ];
-      const read = (id: ComponentId) => fs.readFileSync(id, 'utf-8');
-      const underDirs = (file: string): boolean =>
-        dirs.some((d) => file === d || file.startsWith(d + path.sep));
-
-      // Re-scan the non-`.svelte` modules for `.svelte` call sites and re-apply
-      // `preserve` (docs §4.2).  Dev uses the same relative-only `fsResolve` the dev
-      // crawl uses, so the escape scope matches the crawl scope — dev is never more
-      // unsound than build.  The sorted-join key lets a change that does not move the
-      // escape set skip the reload.
-      let escapedKey = '';
-      const currentEscaped = async (): Promise<ComponentId[]> => {
-        const result = await computeEscapedComponents({
-          entryDirs: dirs,
-          root,
-          preserve: options.preserve,
-          components: entryComponents,
-          devOnly: isDevOnly,
-          exclude,
-          resolve: fsResolve,
-          readFile: read,
-        });
-        reportEscapeDiagnostics(result);
-        escapedKey = [...result.escaped].sort().join('\n');
-        return result.escaped;
-      };
-
-      devShaker = new DevShaker(
-        entryComponents,
-        fsResolve,
-        read,
-        devMode,
-        getParse(),
-        await currentEscaped(),
+  /** Components the user pinned, by the file part of their module id. */
+  const preservedIds = (environments: CapturedEnvironment[]): ModuleId[] => {
+    const ids = new Set<ModuleId>();
+    for (const { modules } of environments) {
+      for (const module of modules) if (module.kind === 'svelte') ids.add(module.id);
+    }
+    const files = [...ids].map((id) => id.split('?')[0]!);
+    const { matched, unmatched } = partitionPreserve(options.preserve, config.root, files);
+    if (unmatched.length > 0) {
+      warn(
+        `\`preserve\` matched no component for ${unmatched.length} ` +
+          `entr${unmatched.length === 1 ? 'y' : 'ies'} (check the path, and that a file entry ` +
+          `keeps its extension); the intended component is NOT preserved:\n` +
+          unmatched.map((e) => `  - ${e}`).join('\n'),
       );
-      shaken = await devShaker.init();
+    }
+    return [...ids].filter((id) => matched.has(id.split('?')[0]!));
+  };
 
-      const applyDelta = (result: {
-        changed: Record<ComponentId, string>;
-        removed: ComponentId[];
-      }): void => {
-        for (const [id, code] of Object.entries(result.changed)) shaken[id] = code;
-        for (const id of result.removed) delete shaken[id];
-        server.moduleGraph.invalidateAll();
-        server.ws.send({ type: 'full-reload' });
-      };
+  const makePlan = (environments: CapturedEnvironment[]): ShakePlan | null => {
+    const { input, moduleIds } = linkGraph({ environments }, preservedIds(environments));
+    if (input.files.length === 0) return null;
+    const shaken = runEngine(input);
+    const plan: ShakePlan = {
+      changed: new Map(),
+      variants: new Map(),
+      originals: new Map(),
+      variantIds: new Map(),
+    };
+    const sources = new Map<ModuleId, string>();
+    const outputs: Record<ModuleId, string> = {};
+    for (const { id: engineId, code } of input.files) {
+      const id = moduleIds.get(engineId)!;
+      const output = shaken.files[engineId]!;
+      sources.set(id, code);
+      outputs[id] = output;
+      if (output !== code) plan.changed.set(id, output);
+    }
+    for (const [specifier, code] of shaken.variants) {
+      const id = variantModuleId(specifier, moduleIds);
+      plan.variantIds.set(specifier, id);
+      plan.variants.set(id, code);
+      plan.originals.set(id, VARIANT_ID.exec(id)![1]!);
+    }
+    reportSizes(outputs, (id) => sources.get(id)!, config.root, options.verbose === true, log);
+    return plan.changed.size === 0 ? null : plan;
+  };
 
-      // A `.svelte` add/remove changes the call-site set (a new caller can
-      // un-shake a child; a removed one can re-shake it — docs §4).  Re-shake and
-      // full-reload: over-invalidation is always sound, and add/remove is rare
-      // enough that fine-grained HMR for it is not worth the complexity here.
-      // Dev-only files are discounted by both scans, so an edit to one never moves
-      // the shake — skip them here too, or a `Foo.test.svelte` save would retrigger a
-      // full re-shake for no effect.
-      const isOurs = (file: string): boolean =>
-        file.endsWith('.svelte') && underDirs(file) && !isDevOnly(file);
-      const onGraphChange = async (file: string, kind: 'added' | 'removed'): Promise<void> => {
-        if (!devShaker || !isOurs(file)) return;
-        applyDelta(await devShaker.update({ [kind]: [file] }));
-      };
-      server.watcher.on('add', (file) => void onGraphChange(file, 'added'));
-      server.watcher.on('unlink', (file) => void onGraphChange(file, 'removed'));
+  /** Why the captured graph cannot be shaken, or `null` when it can.  Server HTML is
+   * hydrated by a client that must have made the same folds, so both sides have to be in
+   * the one graph the decision is made on. */
+  const incompleteness = (environments: CapturedEnvironment[]): string | null => {
+    // SvelteKit always builds both; a missing client means no page ships JavaScript.
+    if (isKit()) return null;
+    const has = (consumer: string): boolean => environments.some((e) => e.consumer === consumer);
+    const alone = has('client') ? 'client' : 'server';
+    if (alone === 'client' && (has('server') || !environments.some((e) => e.hydrates))) return null;
+    return (
+      `this command builds only the ${alone} side of an app whose server HTML may be ` +
+      `hydrated, and shaking one side alone would break hydration. Build both together ` +
+      `with \`vite build --app\``
+    );
+  };
 
-      // A non-`.svelte` module changing can add or drop a `.ts`/`.js` call site,
-      // shifting the escape set — a component may now need bailing, or become
-      // foldable again (docs §4.2).  Recompute; only when the set actually moved do
-      // we re-shake and full-reload (over-invalidation is sound, but pointless
-      // reloads on unrelated `.ts` edits are avoided).
-      const onModuleChange = async (file: string): Promise<void> => {
-        if (!devShaker || !isScannableModule(file) || !underDirs(file) || isDevOnly(file)) return;
-        const before = escapedKey;
-        devShaker.setEscaped(await currentEscaped());
-        if (escapedKey === before) return;
-        applyDelta(await devShaker.update({}));
-      };
-      server.watcher.on('change', (file) => void onModuleChange(file));
-      server.watcher.on('add', (file) => void onModuleChange(file));
-      server.watcher.on('unlink', (file) => void onModuleChange(file));
-    },
-
-    // Dev HMR: re-shake the changed file and WIDEN the update set with every
-    // component whose slimmed output changed — crucially the un-edited children
-    // whose residual shifted because a call site changed (the module-graph
-    // divergence, docs §3 M2).  Returning a superset is sound; under-reporting
-    // would leave stale output in the browser.
-    async handleHotUpdate(ctx) {
-      if (!devShaker || !ctx.file.endsWith('.svelte')) return;
-      const result = await devShaker.update({ changed: [ctx.file] });
-      for (const [id, code] of Object.entries(result.changed)) shaken[id] = code;
-      for (const id of result.removed) delete shaken[id];
-
-      const widened = new Set(ctx.modules);
-      for (const id of Object.keys(result.changed)) {
-        const mods = ctx.server.moduleGraph.getModulesByFile(id);
-        if (!mods) continue;
-        for (const m of mods) {
-          // Invalidate so vite-plugin-svelte re-runs our `transform` (now serving
-          // the new `shaken[id]`) and recompiles — including the extracted CSS in
-          // the `?svelte&type=style` sub-resource (value-set narrowing's CSS rule
-          // removal lives there).
-          ctx.server.moduleGraph.invalidateModule(m);
-          widened.add(m);
-        }
-      }
-      return [...widened];
-    },
-
-    // Phase 1 (docs §6.1): crawl the whole component graph and compute plans
-    // before any file is compiled.  Skipped in serve — `configureServer` owns the
-    // dev path and has already populated `shaken` via the incremental engine.
-    async buildStart() {
-      if (devShaker) return;
-      const dirs = (options.entries ?? ['.']).map((p) => path.resolve(root, p));
-      // One dev-only predicate for both scans, compiled against the Vite root so
-      // custom patterns are root-relative regardless of the entry dir (docs §8.1.1).
-      const isDevOnly = compileDevOnly(root, options.devOnly);
-      // The engine's entry components, collected from the entry DIRS: `entries`
-      // names the roots to crawl from, these are the `.svelte` files under them.
-      // Dedup: nested entries (`['src', 'src/lib']`) would otherwise collect a
-      // `.svelte` under both.  A Set keeps each file once, in first-seen order.
-      const entryComponents = [
-        ...new Set(dirs.flatMap((d) => collectSvelteFiles(d, isDevOnly, exclude))),
-      ];
-      if (entryComponents.length === 0) {
-        shaken = {};
-        variantSources = new Map();
+  /** Rehearse the build and decide.  A build that cannot be rehearsed is left unshaken:
+   * it then either succeeds as written or reports the same error itself. */
+  const rehearse = async (target: RehearsalTarget, builder?: ViteBuilder): Promise<void> => {
+    const own = openSession(target.app ? null : target.environment);
+    // An in-process rehearsal resolves the config again through this same instance.
+    const outer = config;
+    try {
+      const refusal = await capture(own, target, builder);
+      if (refusal !== null) {
+        warn(`skipped the shake: ${refusal}. Every component is compiled as written.`);
         return;
       }
-      const read = (id: ComponentId) => fs.readFileSync(id, 'utf-8');
+    } finally {
+      config = outer;
+      own.mode = 'apply';
+      received.clear();
+      pending.clear();
+    }
+    try {
+      own.plan = makePlan(own.environments);
+    } catch (error) {
+      // Nothing was decided, so the next build must not join this session.
+      sessions.delete(sessionKey());
+      throw error;
+    }
+  };
 
-      // A resolved id with no file behind it — a `\0`-prefixed virtual id, or a
-      // path-shaped one whose source another plugin's `load` hook supplies — cannot
-      // be read here: Vite's load pipeline would also run every `transform` (ours
-      // included) before the shake exists.  Such an id resolves to `null`, so it is
-      // never read or rewritten; `onVirtual` lets the crawl record it (see below).
-      const resolveWith = (onVirtual: (id: string) => void): Resolve => {
-        const onDisk = (id: string): ComponentId | null => {
-          if (!id.startsWith('\0') && fs.existsSync(id)) return id;
-          onVirtual(id);
-          return null;
-        };
-        // Resolve relative imports straight off disk (fast, and the id matches what
-        // Vite hands `transform`), but send bare specifiers through Vite's resolver
-        // so a component library consumed as `@scope/ui` (the design-system shape)
-        // is crawled into the program and shaken instead of treated as an opaque
-        // external.  The arrow keeps `this` bound to the Rollup plugin context.
-        return async (source, importer) => {
-          if (source.startsWith('.') || path.isAbsolute(source)) {
-            const id = await fsResolve(source, importer);
-            // A missing relative `.js`/`.ts` target (an extensionless `./lib`) is
-            // left to the barrel reader, which already treats an unreadable barrel
-            // as unfollowed; only a missing COMPONENT is a virtual one.
-            return id !== null && id.endsWith('.svelte') ? onDisk(id) : id;
-          }
-          // `this.resolve` THROWS for specifiers some plugin in the chain rejects
-          // (a types-only subpath like `svelte/elements`, a virtual id, etc.).  A
-          // specifier we cannot resolve is simply out of scope — never a build
-          // error — so swallow it and leave that barrel branch unfollowed.
-          let resolved: Awaited<ReturnType<typeof this.resolve>>;
-          try {
-            resolved = await this.resolve(source, importer);
-          } catch {
-            return null;
-          }
-          if (!resolved || resolved.external) return null;
-          return onDisk(resolved.id.split('?')[0]!);
-        };
-      };
-      // A virtual COMPONENT is one whose source we cannot read — and whatever it
-      // renders is a call site we cannot see.  Any real component may be among
-      // them, so no fold can be proven against the call sites we do see: the shake
-      // is dropped (see `finish`).  The crawl resolves only component imports and
-      // the barrels they go through, so every virtual id it meets counts.  The
-      // escape scan resolves every specifier of every `.ts` module, where a virtual
-      // id (`$env/static/public`) is usually an ordinary module, so there only a
-      // `.svelte` one counts.
-      const virtualComponents = new Set<string>();
-      const resolve = resolveWith((id) => {
-        if (id.endsWith('.svelte')) virtualComponents.add(id);
-      });
-      const crawlResolve = resolveWith((id) => virtualComponents.add(id));
+  /** Fill `own.environments`; returns why that was not possible, or `null`. */
+  const capture = async (
+    own: Session,
+    target: RehearsalTarget,
+    builder: ViteBuilder | undefined,
+  ): Promise<string | null> => {
+    if (config.build.watch) return 'watch mode rebuilds a graph that keeps changing';
+    try {
+      const inlineConfig = serializeInlineConfig(config.inlineConfig);
+      if (inlineConfig !== null) {
+        own.environments = (await rehearseInChild(config, inlineConfig, target)).environments;
+      } else if (isKit() || (target.app && hasForeignBuildApp(config))) {
+        return 'a framework that drives the build needs its Vite config in a config file';
+      } else {
+        const names = target.app ? Object.keys(builder!.environments) : [target.environment];
+        await rehearseInProcess(config, names);
+      }
+    } catch (error) {
+      return `the rehearsal build failed (${messageOf(error)})`;
+    }
+    return incompleteness(own.environments);
+  };
 
-      const finish = (files: Record<ComponentId, string>, variants: Map<string, string>): void => {
-        if (virtualComponents.size === 0) {
-          shaken = files;
-          variantSources = variants;
-          reportSizes(shaken, read, root, options.verbose === true, log);
+  /** The session `environment`'s build belongs to, if it was opened before it. */
+  const joinSession = (environment: Environment): Session | undefined => {
+    const open = sessions.get(sessionKey());
+    if (!open || open.closed.has(environment.name)) return undefined;
+    // SvelteKit 2 builds the client from inside the server's build.
+    if (open.environment === null || isKit()) return open;
+    return open.environment === environment.name ? open : undefined;
+  };
+
+  const isCaptureOver = (environment: Environment, seen: CapturedEnvironment[]): boolean => {
+    // What SvelteKit does after the client (prerender, adapt) must happen only once.
+    if (isKit()) return environment.config.consumer === 'client';
+    if (config.builder === undefined) return true;
+    const names = new Set(seen.map((e) => e.name));
+    return Object.keys(config.environments).every((name) => names.has(name));
+  };
+
+  /** The recorded environment this build must reproduce; `null` when not verifying. */
+  const rehearsed = (environment: Environment): CapturedEnvironment | null =>
+    (session?.mode === 'apply' &&
+      session.plan &&
+      session.environments.find((e) => e.name === environment.name)) ||
+    null;
+
+  const mismatch = (details: string[]): string =>
+    `the build differs from its rehearsal, so the shake may have removed code that is ` +
+    `needed:\n${details.map((d) => `  - ${d}`).join('\n')}\n` +
+    `A plugin probably produces a different result each time it runs. Make it ` +
+    `deterministic, or remove the shaker from this build.`;
+
+  const plugin = {
+    name: PLUGIN_NAME,
+    apply: 'build',
+
+    configResolved(resolved) {
+      config = resolved;
+      svelteApi = requireSvelteApi(resolved);
+      // Let the Svelte plugin's own filter decide what is a component, as it does for
+      // its compile step.
+      plugin.transform.filter = svelteApi.filter;
+      if (captureFile !== undefined) {
+        const finish = (): never => finishCapture(sessions.get(sessionKey())?.environments ?? []);
+        finishBeforeAdapter(resolved, finish);
+        onBuildEnd(finish);
+      }
+    },
+
+    buildApp: {
+      order: 'pre',
+      async handler(builder) {
+        if (captureFile !== undefined) {
+          openSession(null);
           return;
         }
-        shaken = {};
-        variantSources = new Map();
-        warn(
-          `skipped the shake for this build: ${virtualComponents.size} imported component(s) ` +
-            `have no file on disk (a virtual module, or one another plugin's \`load\` hook ` +
-            `supplies), so the components they render — and the props they pass — are ` +
-            `invisible to the shake. Every component is compiled as written:\n` +
-            [...virtualComponents]
-              .map(
-                (id) =>
-                  `  - ${id.startsWith('\0') ? `\\0${id.slice(1)}` : path.relative(root, id)}`,
-              )
-              .join('\n'),
-        );
-      };
+        await rehearse({ app: true }, builder);
+      },
+    },
 
-      // Components used from OUTSIDE the `.svelte` graph must not be folded (docs
-      // §4.2): those a non-`.svelte` module imports (found by the scan) plus any the
-      // user pinned via `preserve`.  Hand the engine that escape set, and surface the
-      // scan's diagnostics (unparseable modules / unmatched `preserve`) as warnings.
-      const escapeScan = await computeEscapedComponents({
-        entryDirs: dirs,
-        root,
-        preserve: options.preserve,
-        components: entryComponents,
-        devOnly: isDevOnly,
-        exclude,
-        resolve,
-        readFile: read,
-      });
-      reportEscapeDiagnostics(escapeScan);
-      const escaped = escapeScan.escaped;
-
-      // The monomorphization net-win gate's size proxy, computed by rsvelte's client
-      // codegen (`@rsvelte/compiler`), for the JS engine so its gate decides
-      // byte-for-byte like the native engine (which computes the SAME proxy in-process).
-      // Loaded lazily by the JS mono branch only — the native path sizes in Rust and
-      // never needs it. If `@rsvelte/compiler` can't load, sizing returns null and the
-      // gate specializes nothing — sound (never bloat), just unoptimized.
-      const loadOwnSize = (): OwnSize => tryLoadRsvelteOwnSize() ?? (() => null);
-
-      // Decide the engine. The native (napi) Rust engine parses with rsvelte IN
-      // PROCESS and keeps the ASTs Rust-side, so no whole-program AST crosses a
-      // boundary — it is by far the fastest and has no size ceiling, but it ships as a
-      // per-platform prebuilt binary that may not exist for every install.
-      //   `'rust'` — the native engine (throws if it cannot load).
-      //   `'auto'` — the native engine if it loads, else JS.
-      //   `'js'`   — the JS engine.
-      // Both are differentially tested to emit byte-identical output.
-      const engineChoice = options.engine ?? 'auto';
-      // `parser: 'svelte'` asks for svelte/compiler, which the native engine (always
-      // in-process rsvelte) cannot honor — so it forces the native engine off, and the
-      // shake falls back to the JS engine, which parses with the requested parser.
-      const nativeAllowed = options.parser !== 'svelte';
-      const native = engineChoice !== 'js' && nativeAllowed ? tryLoadNativeEngine() : null;
-      if (!native && engineChoice === 'rust') {
-        throw new Error(
-          '[vite-plugin-svelte-shaker] engine: "rust" was requested but the native Rust ' +
-            'engine could not be loaded' +
-            (nativeAllowed
-              ? ' (no prebuilt binary for this platform, or a compatibility mismatch)'
-              : ' because `parser: "svelte"` forces it off — the native engine always ' +
-                'parses in-process with rsvelte') +
-            '. Remove the option (or use engine: "js") to use the JS engine, whose output ' +
-            'is byte-identical.',
-        );
-      }
-
-      if (native) {
-        // Native Rust engine (napi): parses with rsvelte in process, shakes over the
-        // retained ASTs, and returns only the edits — byte-identical to the JS engine,
-        // monomorphization included (mono off -> an empty variant set). The `parser`
-        // option does not apply here (the session always parses in-process rsvelte).
-        //
-        // Defense in depth: `tryLoadNativeEngine` already rejects an ABI-incompatible
-        // binary (`engineApiVersion`), but any OTHER native failure (a napi marshaling
-        // error, an unforeseen throw) must NOT crash the build — degrade to the JS
-        // engine with a warning. `session.shake` is `catch_unwind`, so a native panic
-        // surfaces here as a throw rather than aborting the process.
-        try {
-          const result = await svelteShakerNativeWithMono(
-            native,
-            entryComponents,
-            crawlResolve,
-            read,
-            mono,
-            escaped,
-          );
-          finish(result.files, result.variants);
-          return;
-        } catch (err) {
-          warn(
-            `the native engine failed at runtime (${err instanceof Error ? err.message : String(err)}); ` +
-              `falling back to the JS engine for this build`,
-          );
-          // Fall through to the always-available JS engine below.
-        }
-      }
-
-      if (!mono.enabled) {
-        // JS engine, monomorphization off: byte-for-byte the unused-prop fold /
-        // constant fold / value-set narrowing output.
-        finish(
-          await svelteShaker(entryComponents, crawlResolve, read, getParse(), escaped),
-          new Map(),
-        );
+    // The earliest hook of an environment's build, so that a rehearsal is over before any
+    // plugin sets up state for the real one in `buildStart`.
+    async options() {
+      const { environment } = this as unknown as { environment: Environment };
+      session = joinSession(environment);
+      if (session) return;
+      if (captureFile !== undefined) {
+        session = openSession(null);
         return;
       }
-
-      const result = await svelteShakerWithMono(
-        entryComponents,
-        crawlResolve,
-        read,
-        mono,
-        variantSpecifier,
-        getParse(),
-        escaped,
-        loadOwnSize(),
-      );
-      const variants = new Map<string, string>();
-      for (const v of result.mono.variants.values()) variants.set(variantSpecifier(v.id), v.code);
-      finish(result.files, variants);
+      await rehearse({ app: false, environment: environment.name });
+      session = joinSession(environment);
     },
 
-    // A `?shaker_variant` request resolves to the real child path (so relative
-    // imports inside it work); we keep the query so `load`/`transform` can tell
-    // the variant apart from the base module.  Returning the id verbatim marks it
-    // resolved by us.
-    resolveId(source, importer) {
-      if (!source.includes(`${VARIANT_QUERY}=`)) return null;
-      const [spec, query] = source.split('?');
-      if (!spec || !spec.endsWith('.svelte')) return null;
-      // Resolve the child path relative to the importer (the rewritten owner).
-      const base = importer ? path.dirname(importer.split('?')[0]!) : root;
-      const abs = spec.startsWith('.') ? path.resolve(base, spec) : spec;
-      return `${abs}?${query}`;
+    resolveId: {
+      order: 'pre',
+      async handler(source, importer, resolveOptions) {
+        const variant = session?.plan?.variantIds.get(source);
+        if (variant !== undefined) return variant;
+        const original = importer && session?.plan?.originals.get(importer);
+        if (!original) return null;
+        // Every variant asks for its stylesheet by the component's file name, which would
+        // find the base component's — absent when all call sites were specialized.
+        if (STYLE_ID.test(source)) return `${importer}&${STYLE_QUERY}`;
+        // Anything else a variant imports is what the component it was made from imports.
+        return this.resolve(source, original, { ...resolveOptions, skipSelf: true });
+      },
     },
 
-    load(id) {
-      // Vite's default loader reads the file on disk ignoring the query, which
-      // would give the UNspecialized child source.  Serve the variant residual
-      // ourselves so the `?shaker_variant` request gets the specialized code.
-      if (!id.includes(`${VARIANT_QUERY}=`)) return null;
-      return variantSources.get(id) ?? null;
+    load: {
+      order: 'pre',
+      handler(id) {
+        const { variants } = session?.plan ?? {};
+        // Only a placeholder: `transform` swaps in the specialized source after the
+        // preprocessors, which have already run on what it was made from.
+        if (variants?.has(id)) return '';
+        const owner = STYLE_ID.exec(id)?.[1];
+        return owner !== undefined && variants?.has(owner)
+          ? loadStyle(owner, this.getModuleInfo(owner)?.meta['svelte'] as SvelteMeta)
+          : null;
+      },
     },
 
-    // Phase 2: hand the slimmed source to the Svelte plugin.
-    transform(code, id) {
-      // A specialized-variant request: its source is already the residual we put
-      // there in `load`, so let it flow through to vite-plugin-svelte untouched.
-      if (id.includes(`${VARIANT_QUERY}=`)) return null;
-      // Only the *main* `.svelte` module request must be slimmed. vite-plugin-svelte
-      // splits a component into sub-resource requests (`Foo.svelte?svelte&type=style&lang.css`,
-      // `…&type=script`) whose path still ends in `.svelte`; returning the full
-      // slimmed source for those would clobber the extracted CSS/JS with raw
-      // component source. Skip anything carrying the Svelte sub-resource marker.
-      if (id.includes('svelte&type=')) return null;
-      const file = id.split('?')[0]!;
-      if (!file.endsWith('.svelte')) return null;
-      const out = shaken[file];
-      if (out == null || out === code) return null;
-      // Real shaken→original mappings are a later engine milestone
-      // (docs/RUST-MIGRATION.md — `TransformResult.map`). Until then we replace
-      // the source without a map, so we return the `{ mappings: '' }` sentinel that
-      // Rollup's public `SourceMapInput` type carries as an explicit member: its
-      // runtime (`decodedSourcemap`) special-cases that value as "no map declared"
-      // and skips it instead of setting the missing-map flag, so SOURCEMAP_BROKEN
-      // never fires. A bare string would leave the flag set and trigger the warning.
-      return { code: out, map: { mappings: '' } };
+    transform: {
+      filter: {} as Partial<SvelteApi['filter']>,
+      handler(this: TransformContext, code: string, id: ModuleId) {
+        const { environment } = this;
+        const request = svelteApi.idParser(id, environment.config.consumer === 'server');
+        if (!request || request.raw || !session) return null;
+        const { mode, plan } = session;
+        if (mode === 'apply' && !plan) return null;
+        const variant = plan?.variants.get(id);
+        if (variant !== undefined) return replaceSource(variant);
+
+        const sources = received.get(environment.name) ?? new Map<ModuleId, string>();
+        received.set(environment.name, sources.set(id, code));
+        if (mode === 'capture') return null;
+
+        const output = plan!.changed.get(id);
+        const recorded = rehearsed(environment);
+        if (!recorded) {
+          if (output === undefined) return null;
+          return this.error(mismatch([`the "${environment.name}" environment was not built`]));
+        }
+        const before = recorded.modules.find((m) => m.id === id);
+        if (before?.kind !== 'svelte') return this.error(mismatch([`${id} was not built`]));
+        if (before.code !== code) return this.error(mismatch([`the source of ${id} changed`]));
+        return output === undefined ? null : replaceSource(output);
+      },
     },
-  };
+
+    async buildEnd(error) {
+      const { environment } = this;
+      if (error) {
+        sessions.delete(sessionKey());
+        return;
+      }
+      const recorded = rehearsed(environment);
+      if (session?.mode !== 'capture' && !recorded) return;
+      const known = new Map(recorded?.modules.map((m) => [m.id, m]));
+      const originals = session?.plan?.originals ?? new Map<ModuleId, ModuleId>();
+      const components = received.get(environment.name) ?? new Map<ModuleId, string>();
+      const strays = strayVariantImports(this, originals, components, known);
+      if (strays.length > 0) this.error(mismatch(strays));
+      pending.set(environment.name, await captureModules(this, components, known, originals));
+    },
+
+    generateBundle(_options, bundle) {
+      const { environment } = this;
+      const modules = pending.get(environment.name);
+      if (!session || !modules) return;
+      const live = liveModuleIds(bundle);
+      const { consumer } = environment.config;
+      const seen: CapturedEnvironment = {
+        name: environment.name,
+        consumer,
+        hydrates: consumer === 'client' && mentionsHydration(this, live),
+        modules: withLiveness(modules, live),
+      };
+      if (session.mode === 'capture') {
+        session.environments.push(seen);
+        if (captureFile === undefined) throw new RehearsalComplete();
+        if (isCaptureOver(environment, session.environments)) finishCapture(session.environments);
+        return;
+      }
+      const regressions = graphRegressions(rehearsed(environment)!, seen);
+      if (regressions.length > 0) this.error(mismatch(regressions));
+    },
+
+    closeBundle() {
+      if (session?.mode === 'apply') session.closed.add(this.environment.name);
+    },
+  } satisfies Plugin;
+  return plugin;
 }
