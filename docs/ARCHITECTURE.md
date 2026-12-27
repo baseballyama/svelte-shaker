@@ -565,7 +565,7 @@ packages/
 
 ### 8.1 プラグイン API
 
-オプションの一覧と意味は `src/vite.ts` の `ShakerOptions` と README を正とする。キー集合は閉じており、未知の
+オプションの一覧と意味は `src/vite.ts` の `ShakerOptions` と `docs/guide.md` を正とする。キー集合は閉じており、未知の
 キーや廃止したキーはビルド開始時に throw する。黙って無視すると、設定したはずのものが効かないままビルドが通る
 （`preserve` の綴り間違いなら、守りたかったコンポーネントが shake されて出荷される）。
 

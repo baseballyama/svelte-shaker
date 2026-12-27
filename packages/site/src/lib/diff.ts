@@ -39,11 +39,11 @@ export function diffLines(before: string, after: string): DiffLine[] {
   while (i < m) out.push({ kind: 'del', text: a[i++]! });
   while (j < n) out.push({ kind: 'add', text: b[j++]! });
 
-  // Collapse long runs of unchanged lines into a fold marker for readability.
-  return collapse(out);
+  return out;
 }
 
-function collapse(lines: DiffLine[], context = 2): DiffLine[] {
+/** Collapse long runs of unchanged lines into a fold marker for readability. */
+export function collapse(lines: DiffLine[], context = 2): DiffLine[] {
   const changed = lines.map((l) => l.kind !== 'keep');
   const keep = new Array(lines.length).fill(false);
   for (let i = 0; i < lines.length; i++) {

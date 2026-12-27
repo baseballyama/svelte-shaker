@@ -56,7 +56,7 @@
   <div class="grid">
     <section class="col">
       <div class="col-head">
-        <span class="mono-label">input</span>
+        <h3>Before</h3>
         <div class="tabs">
           {#each fileNames as name (name)}
             <button
@@ -92,7 +92,7 @@
     gap: 14px;
   }
   .col {
-    border: 1px solid var(--line);
+    border: 3px solid var(--outline);
     border-radius: var(--r);
     background: var(--panel);
     display: flex;
@@ -101,13 +101,14 @@
     overflow: hidden;
   }
   .col-head {
+    min-height: 52px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
     padding: 9px 14px;
-    border-bottom: 1px solid var(--line);
-    background: var(--bg-1);
+    border-bottom: 3px solid var(--outline);
+    background: var(--steel);
   }
   .tabs {
     display: flex;
@@ -117,7 +118,7 @@
   .tab {
     background: transparent;
     border: 0;
-    color: var(--ink-faint);
+    color: var(--ink-dim);
     font-size: 13px;
     padding: 3px 8px;
     border-radius: 6px;
@@ -127,8 +128,8 @@
     color: var(--ink-dim);
   }
   .tab.on {
-    color: var(--accent);
-    background: var(--accent-bg);
+    color: var(--ink);
+    background: var(--panel);
   }
 
   @media (max-width: 860px) {

@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { ShakeOutput } from './engine';
+  import { formatBytes } from './format';
 
   let { result, running }: { result: ShakeOutput | null; running: boolean } = $props();
 
@@ -10,64 +11,39 @@
     return b === 0 ? 0 : Math.max(0, Math.round(((b - a) / b) * 100));
   });
 
-  function kb(n: number): string {
-    return n < 1024 ? `${n} B` : `${(n / 1024).toFixed(1)} kB`;
-  }
-
   const afterFrac = $derived.by(() => {
     if (!result) return 1;
     const b = result.before.js + result.before.css;
     const a = result.after.js + result.after.css;
     return b === 0 ? 1 : Math.min(1, a / b);
   });
-
-  // One quiet line: only the eliminations that actually happened.
-  const elimLine = $derived.by(() => {
-    const e = result?.eliminated;
-    if (!e) return '';
-    const parts: string[] = [];
-    if (e.propsFolded) parts.push(`${e.propsFolded} props folded`);
-    if (e.propsNarrowed) parts.push(`${e.propsNarrowed} props narrowed`);
-    if (e.deadBranches) parts.push(`${e.deadBranches} dead branch${e.deadBranches > 1 ? 'es' : ''}`);
-    if (e.cssRules) parts.push(`${e.cssRules} CSS rule${e.cssRules > 1 ? 's' : ''}`);
-    if (e.componentsDropped)
-      parts.push(`${e.componentsDropped} module${e.componentsDropped > 1 ? 's' : ''} dropped`);
-    return parts.join(' · ');
-  });
 </script>
 
 <div class="size" class:err={!!result?.error}>
   {#if result?.error}
-    <div class="size-err">⚠ {result.error}</div>
+    <div class="size-err">{result.error}</div>
   {:else if result}
     <div class="size-nums">
-      <span class="from">{kb(result.before.js + result.before.css)}</span>
-      <span class="arrow">→</span>
-      <span class="to">{kb(result.after.js + result.after.css)}</span>
-      <span class="pct" class:zero={savedPct === 0}>−{savedPct}%</span>
-      <span class="meta"
-        >compiled JS+CSS · {result.after.modules}/{result.before.modules} modules</span
-      >
+      <span class="from">{formatBytes(result.before.js + result.before.css)}</span>
+      <span class="to">{formatBytes(result.after.js + result.after.css)}</span>
+      <span class="pct" class:zero={savedPct === 0}>{savedPct}% smaller</span>
     </div>
     <div class="track">
       <div class="fill" style:width="{afterFrac * 100}%"></div>
     </div>
-    {#if elimLine}
-      <div class="elim">{elimLine}</div>
-    {/if}
     {#if result.eliminated.bailed.length > 0}
-      <div class="bailed">bailed (kept safe): {result.eliminated.bailed.join(', ')}</div>
+      <div class="bailed">Left as written: {result.eliminated.bailed.join(', ')}</div>
     {/if}
   {:else}
-    <div class="size-nums"><span class="meta">compiling…</span></div>
+    <div class="size-nums"><span class="meta">Compiling…</span></div>
   {/if}
   {#if running}<span class="spin" aria-hidden="true"></span>{/if}
 </div>
 
 <style>
   .size {
-    border: 1px solid var(--line);
-    background: var(--bg-1);
+    border: 3px solid var(--outline);
+    background: var(--panel);
     border-radius: var(--r);
     padding: 14px 18px;
     position: relative;
@@ -87,37 +63,30 @@
     flex-wrap: wrap;
   }
   .from {
+    text-decoration: line-through;
     color: var(--ink-dim);
     font-size: 19px;
   }
-  .arrow {
-    color: var(--ink-faint);
-  }
   .to {
-    color: var(--accent);
+    color: var(--ink);
     font-size: 28px;
     font-weight: 700;
-    font-family: var(--display);
   }
   .pct {
-    font-family: var(--display);
     font-weight: 700;
-    color: var(--accent);
-    border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
-    background: var(--accent-bg);
+    color: var(--ink);
+    background: var(--amber-soft);
     padding: 2px 8px;
     border-radius: 7px;
     font-size: 13.5px;
   }
   .pct.zero {
     color: var(--ink-faint);
-    border-color: var(--line-2);
     background: transparent;
   }
   .meta {
     color: var(--ink-faint);
-    font-size: 13.5px;
-    margin-left: auto;
+    font-size: 15px;
   }
   .track {
     margin-top: 10px;
@@ -128,14 +97,9 @@
   }
   .fill {
     height: 100%;
-    background: var(--accent);
+    background: var(--amber);
     border-radius: 6px;
     transition: width 0.5s cubic-bezier(0.22, 1, 0.36, 1);
-  }
-  .elim {
-    margin-top: 10px;
-    font-size: 14px;
-    color: var(--ink-dim);
   }
   .bailed {
     margin-top: 6px;
