@@ -19,6 +19,7 @@ import type { Parse, ParseCache } from './parse.js';
 import {
   CAPTURE_FILE_ENV,
   finishCapture,
+  keepFiles,
   onBuildEnd,
   rehearseInChild,
   rehearseInProcess,
@@ -270,6 +271,7 @@ const SVELTE_CONFIG_PLUGIN = `${SVELTE_PLUGIN}:config`;
 const SVELTE_COMPILE_PLUGIN = `${SVELTE_PLUGIN}:compile`;
 const KIT_COMPILE_PLUGIN = 'vite-plugin-sveltekit-compile';
 const KIT_ADAPTER_PLUGIN = 'vite-plugin-sveltekit-adapter';
+const KIT_SETUP_PLUGIN = 'vite-plugin-sveltekit-setup';
 
 /**
  * Our `transform` must be the last thing that touches a component before the compiler:
@@ -327,6 +329,20 @@ function finishBeforeAdapter(config: ResolvedConfig, finish: () => never): void 
     const compiler = find(KIT_COMPILE_PLUGIN);
     if (compiler) compiler.closeBundle = { sequential: true, handler: () => finish() };
   }
+}
+
+/**
+ * Where SvelteKit puts the modules it generates.  It writes them while it loads the
+ * config, with the app version inside, and that defaults to the current time: a
+ * rehearsal leaves its own version behind, and pages would then name another version
+ * than their scripts and never hydrate.
+ */
+function kitGeneratedDir(config: ResolvedConfig): string {
+  const { options } = config.plugins.find((p) => p.name === KIT_SETUP_PLUGIN)!.api as {
+    // SvelteKit 2 nests its own options under `kit`; SvelteKit 3 does not.
+    options: { kit?: { outDir: string }; outDir: string };
+  };
+  return path.join((options.kit ?? options).outDir, 'generated');
 }
 
 /** The part of the `transform` hook's context we use. */
@@ -621,7 +637,12 @@ export function shaker(options: ShakerOptions = {}): Plugin {
     try {
       const inlineConfig = serializeInlineConfig(config.inlineConfig);
       if (inlineConfig !== null) {
-        own.environments = (await rehearseInChild(config, inlineConfig, target)).environments;
+        const restore = isKit() ? keepFiles(kitGeneratedDir(config)) : undefined;
+        try {
+          own.environments = (await rehearseInChild(config, inlineConfig, target)).environments;
+        } finally {
+          restore?.();
+        }
       } else if (isKit() || (target.app && hasForeignBuildApp(config))) {
         return 'a framework that drives the build needs its Vite config in a config file';
       } else {

@@ -9,9 +9,17 @@
  * runs in this one.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { InlineConfig, ResolvedConfig } from 'vite';
 import type { CapturedEnvironment, CapturedGraph } from './graph.js';
@@ -112,6 +120,23 @@ export async function rehearseInChild(
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/**
+ * Remember the files under `dir`; the returned function puts them back.  For files the
+ * real build has already written and a rehearsal in another process writes again.
+ */
+export function keepFiles(dir: string): () => void {
+  const kept = readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(entry.parentPath, entry.name))
+    .map((path) => [path, readFileSync(path)] as const);
+  return () => {
+    for (const [path, content] of kept) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, content);
+    }
+  };
 }
 
 /** Child side: what to do if the build runs to its end without calling `finishCapture`. */
