@@ -47,7 +47,7 @@ pub use crate::mono::MonoOptions;
 /// whole-program bails: the revert-cascade force-bail (`forceBail`), the escape-union
 /// bail, and the outside-the-graph module-escape bail. `config` carries everything but
 /// the ASTs (`edges`, `forceBail`, and — read by the caller — `entries`).
-fn build_models_with_escapes(files: &[ShakeFile], config: &Value) -> (Vec<Model>, HashMap<String, String>) {
+fn build_models_with_escapes<'a>(files: &[ShakeFile<'a>], config: &Value) -> (Vec<Model<'a>>, HashMap<String, String>) {
     // Group resolved edges by their owning file, holding each edge BY REFERENCE (the
     // edges live in `config` for the whole call) so the whole edge set is not cloned.
     let mut edges_by_from: HashMap<&str, Vec<&Value>> = HashMap::new();
@@ -59,10 +59,10 @@ fn build_models_with_escapes(files: &[ShakeFile], config: &Value) -> (Vec<Model>
     // Per-file build is pure and independent; the resulting Vec order is preserved by
     // par_iter().collect(), so mono variant ids (keyed by first caller in program
     // order) stay identical whether or not the fan-out reorders the work.
-    let build_one = |f: &ShakeFile| -> (Model, String, String) {
+    let build_one = |f: &ShakeFile<'a>| -> (Model<'a>, String, String) {
         let empty = Vec::new();
         let edges = edges_by_from.get(f.id).unwrap_or(&empty);
-        let model = build_model_full(f.id, f.ast.clone(), edges);
+        let model = build_model_full(f.id, f.ast, edges);
         (model, f.id.to_string(), f.code.to_string())
     };
     let built: Vec<(Model, String, String)> = {
@@ -204,9 +204,7 @@ fn run_base_phases(models: &[Model], plans: &Plans, code_by_id: &HashMap<String,
 }
 
 /// One file handed to the shake core: its id, its parsed AST, and its source, all
-/// BORROWED. Passing the retained ASTs by reference (rather than folding them into a
-/// cloned input `Value`) is what lets the native session skip a full-program AST
-/// clone at the boundary — the engine clones each AST exactly once, into its `Model`.
+/// BORROWED. The engine never copies an AST: a whole program's take most of its memory.
 pub struct ShakeFile<'a> {
     pub id: &'a str,
     pub ast: &'a Value,
@@ -284,7 +282,7 @@ mod tests {
     fn analyze_edges(ast: &Value, edges: &str) -> Value {
         let edges: Value = serde_json::from_str(edges).unwrap();
         let edge_refs: Vec<&Value> = edges.as_array().map(|a| a.iter().collect()).unwrap();
-        let m = build_model_full("/C.svelte", ast.clone(), &edge_refs);
+        let m = build_model_full("/C.svelte", ast, &edge_refs);
         let props = m.props_info.as_ref().map(|p| &p.props);
         json!({
             "props": props.map(|p| p.iter().map(|d| d.name.clone()).collect::<Vec<_>>()).unwrap_or_default(),

@@ -153,7 +153,7 @@ impl ShakeSession {
         let opts = MonoOptions::from_value(config.get("mono").unwrap_or(&Value::Null));
 
         // Borrow the retained ASTs into the core's `files` slice — no full-program AST
-        // clone at the boundary; the engine clones each AST once, into its Model. The
+        // clone at the boundary, and the engine makes none either. The
         // engine config (`edges`/`entries`/`escaped`/`forceBail`) carries no ASTs, so
         // rebuilding it per cascade pass is cheap.
         let files: Vec<ShakeFile> =

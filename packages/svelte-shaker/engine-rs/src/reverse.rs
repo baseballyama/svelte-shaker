@@ -57,7 +57,7 @@ pub(crate) fn collect_reverse_removals(
 }
 
 fn collect_site_removals(node: &CallSiteNode, reachable: &HashSet<String>, ops: &mut Vec<ReverseOp>) {
-    let attrs = &node.attributes;
+    let attrs = node.attributes;
     // A spread may set ANY prop (including `children`), so nothing at this site is
     // provably unread.
     if attrs.iter().any(|a| type_of(a) == Some("SpreadAttribute")) {

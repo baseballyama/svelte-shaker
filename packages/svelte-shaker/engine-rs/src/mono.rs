@@ -44,17 +44,17 @@ impl MonoOptions {
 }
 
 /// One live `<Child/>` site that folds extra literals (a specialization candidate).
-pub(crate) struct MonoCandidate {
+pub(crate) struct MonoCandidate<'a> {
     pub(crate) owner: String,
-    pub(crate) node: CallSiteNode,
+    pub(crate) node: CallSiteNode<'a>,
     pub(crate) shape: Vec<(String, Literal)>,
     /// The residual this site folds to — the dedup key.
     pub(crate) code: String,
 }
 
-pub(crate) struct MonoBinding {
+pub(crate) struct MonoBinding<'a> {
     pub(crate) owner: String,
-    pub(crate) node: CallSiteNode,
+    pub(crate) node: CallSiteNode<'a>,
     /// `<childId>?shaker_variant=<n>` request specifier this site resolves to.
     pub(crate) variant_spec: String,
     /// The props this site froze and need not pass.
@@ -422,14 +422,14 @@ pub(crate) fn net_win(
 
 /// Compute the monomorphization variants + call-site bindings.  Mirrors `monomorphize` in
 /// mono.ts; pure over models/plans except the JS `own_size` callback.
-pub(crate) fn monomorphize(
-    models: &[Model],
+pub(crate) fn monomorphize<'a>(
+    models: &[Model<'a>],
     plans: &Plans,
     code_by_id: &HashMap<String, String>,
     entries: &[String],
     opts: &MonoOptions,
     own_size: &mut dyn FnMut(&str, &str) -> Option<f64>,
-) -> (Vec<(String, String)>, Vec<MonoBinding>) {
+) -> (Vec<(String, String)>, Vec<MonoBinding<'a>>) {
     let mut variants: Vec<(String, String)> = Vec::new();
     let mut bindings: Vec<MonoBinding> = Vec::new();
     if !opts.enabled {
@@ -719,7 +719,7 @@ pub(crate) fn rewrite_one_site(
     }
     // Remove the frozen-prop attributes (the variant hard-codes them).
     let frozen_names: HashSet<&str> = frozen.iter().map(|(k, _)| k.as_str()).collect();
-    for attr in &node.attributes {
+    for attr in node.attributes {
         if type_of(attr) != Some("Attribute") {
             continue;
         }
