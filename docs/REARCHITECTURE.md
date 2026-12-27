@@ -223,7 +223,10 @@ rsvelte の corpus（珍しい構文を集めたもの）では、両者が受�
 - スタックを使い切ると、WASM では捕捉できる `RangeError` になり、プロセスは落ちない。上限の 1,000 段より浅くても
   起きる（`<div>` の入れ子では 300 段は処理でき、900 段で発生した）。
 - WASM では panic を `catch_unwind` で受けられず、呼び出し全体が失敗する。`own_size` が panic したときの扱いは
-  実装時に決める。
+  プラグインへの組み込み時に決める。
+
+native と WASM は同じ crate（`engine-scan-native`）から作り、入口だけを分ける（`napi_api.rs`、`wasm_api.rs`）。JS 側の
+入口は `src/wasm-engine.ts` で、環境に依存しない。Rust エンジン向けのテストは両方で実行する。プラグインからはまだ使わない。
 
 ## 6. 公開 API
 

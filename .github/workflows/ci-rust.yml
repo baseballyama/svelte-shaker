@@ -20,6 +20,11 @@ on:
       - 'packages/svelte-shaker/tests/vite.test.ts'
       - 'packages/svelte-shaker/tests/module-callsite-vite.test.ts'
       - 'packages/svelte-shaker/tests/native-addon.ts'
+      - 'packages/svelte-shaker/tests/native-link.ts'
+      - 'packages/svelte-shaker/tests/link.test.ts'
+      - 'packages/svelte-shaker/tests/engine-soundness.test.ts'
+      - 'packages/svelte-shaker/tests/wasm-engine.test.ts'
+      - 'packages/svelte-shaker/src/wasm-engine.ts'
       - '.github/workflows/ci-rust.yml'
   pull_request:
     paths:
@@ -29,6 +34,11 @@ on:
       - 'packages/svelte-shaker/tests/vite.test.ts'
       - 'packages/svelte-shaker/tests/module-callsite-vite.test.ts'
       - 'packages/svelte-shaker/tests/native-addon.ts'
+      - 'packages/svelte-shaker/tests/native-link.ts'
+      - 'packages/svelte-shaker/tests/link.test.ts'
+      - 'packages/svelte-shaker/tests/engine-soundness.test.ts'
+      - 'packages/svelte-shaker/tests/wasm-engine.test.ts'
+      - 'packages/svelte-shaker/src/wasm-engine.ts'
       - '.github/workflows/ci-rust.yml'
   workflow_dispatch:
 
@@ -100,3 +110,37 @@ jobs:
           tests/native-link-parity.test.ts
           tests/vite.test.ts
           tests/module-callsite-vite.test.ts
+
+  # The same crate as WebAssembly, held to the same tests.
+  wasm:
+    name: WebAssembly build + test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build
+        working-directory: packages/svelte-shaker/engine-scan-native
+        run: cargo build --release --target wasm32-unknown-unknown
+
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24.22.2
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Test
+        working-directory: packages/svelte-shaker
+        env:
+          SHAKER_TEST_ENGINE: wasm
+        run: >
+          pnpm exec vitest run
+          tests/wasm-engine.test.ts
+          tests/engine-soundness.test.ts
+          tests/native-full-shake.test.ts
+          tests/link.test.ts
+          tests/native-link-parity.test.ts

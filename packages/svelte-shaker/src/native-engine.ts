@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { type MonomorphizeOptions } from './mono.js';
 import { revertCascade } from './revert-cascade.js';
 import type { AnalyzeInput, ComponentId } from './ir.js';
+import type { EngineBinding, EngineSession } from './wasm-engine.js';
 
 // NODE-ONLY: loads the native Rust (napi) engine and drives it from the Vite plugin.
 // Imported only by `vite.ts` (a Node entry), never by the environment-free engine, so
@@ -17,18 +18,8 @@ interface ParsedFile {
   parseError: boolean;
 }
 
-/** The long-lived native session: parse + retain ASTs, then shake to edits. The
- * shake needs no size callback — the monomorphization net-win gate's compiled-byte
- * proxy is computed in-process by rsvelte (`session::own_size`), so the native path
- * never calls back into a JS compiler. */
-interface ShakeSession {
-  parse: (inputJson: string) => string;
-  shake: (configJson: string) => string;
-}
-
-/** The subset of the napi addon the plugin uses. */
-interface NativeEngine {
-  ShakeSession: new () => ShakeSession;
+/** What the plugin uses of the napi addon. */
+interface NativeEngine extends Pick<EngineBinding, 'ShakeSession'> {
   engineApiVersion: () => number;
 }
 
@@ -54,8 +45,8 @@ export function hasSessionApi(mod: Partial<NativeEngine>): mod is NativeEngine {
   // The 0.2.x addon has no `engineApiVersion` export, so this rejects it — the exact
   // skew that would otherwise throw on the new one-argument `shake` call.
   if (typeof versionFn !== 'function' || versionFn() !== EXPECTED_ENGINE_API_VERSION) return false;
-  const ctor = mod.ShakeSession as (new () => ShakeSession) | undefined;
-  const proto = ctor?.prototype as Partial<ShakeSession> | undefined;
+  const ctor = mod.ShakeSession as (new () => EngineSession) | undefined;
+  const proto = ctor?.prototype as Partial<EngineSession> | undefined;
   return (
     typeof ctor === 'function' &&
     typeof proto?.parse === 'function' &&
@@ -106,7 +97,7 @@ export interface NativeMonoResult {
  * unsound.  The caller falls back to the JS engine, which reads it with svelte/compiler.
  */
 export function shakeInputNative(
-  engine: NativeEngine,
+  engine: Pick<EngineBinding, 'ShakeSession'>,
   input: AnalyzeInput,
   mono: MonomorphizeOptions,
 ): NativeMonoResult {
@@ -120,7 +111,7 @@ export function shakeInputNative(
 }
 
 function shakeSession(
-  session: ShakeSession,
+  session: EngineSession,
   input: AnalyzeInput,
   mono: MonomorphizeOptions,
 ): NativeMonoResult {

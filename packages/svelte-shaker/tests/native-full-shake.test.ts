@@ -11,7 +11,7 @@ import {
 import { revertCascade } from '../src/revert-cascade';
 import { tryLoadRsvelteOwnSize } from '../src/rsvelte-parse';
 import { fsReadFile, fsResolve } from '../src/scan';
-import { loadNativeAddon } from './native-addon';
+import { loadNativeAddon, TESTS_WASM } from './native-addon';
 import { memGraph } from './mem-graph';
 import { assertCompiles, cleanTmp } from './diff';
 
@@ -513,16 +513,19 @@ describe.skipIf(!addon)('native ShakeSession revert / parse-error semantics', ()
     expect(facts.files[0]!.parseError).toBe(true);
   });
 
-  // Running out of stack aborts the process, so a deeper AST must be refused up front.
+  // Running out of stack aborts the process, so a deeper AST must be refused up front.  In
+  // WebAssembly it throws, before or after the engine can tell.
   it.each([
     ['markup', '<div>'.repeat(5_000) + '</div>'.repeat(5_000)],
     ['an expression', `<p>{${Array(5_000).fill('a').join('+')}}</p>`],
   ])('reports a parse error for %s nested too deeply to walk', (_what, code) => {
-    const session = new addon!.ShakeSession();
-    const parsed = JSON.parse(
-      session.parse(JSON.stringify({ files: [{ id: '/Deep.svelte', code }] })),
-    );
-    expect(parsed).toEqual({ files: [{ id: '/Deep.svelte', parseError: true }] });
+    const parse = (): string =>
+      new addon!.ShakeSession().parse(JSON.stringify({ files: [{ id: '/Deep.svelte', code }] }));
+    if (TESTS_WASM) {
+      expect(parse).toThrow(RangeError);
+      return;
+    }
+    expect(JSON.parse(parse())).toEqual({ files: [{ id: '/Deep.svelte', parseError: true }] });
   });
 
   it('shakes a component whose AST nests hundreds of levels', () => {

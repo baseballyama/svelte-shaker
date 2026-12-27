@@ -9,10 +9,7 @@ use serde_json::{Map, Number, Value};
 /// running out of stack aborts the Node process, which no `catch_unwind` stops. A deeper
 /// component counts as one rsvelte cannot parse. An element takes three levels and an
 /// operator one, so source written by hand stays far below.
-const MAX_AST_DEPTH: usize = 1_000;
-
-/// The stack of a thread that walks an AST of [`MAX_AST_DEPTH`]: room for 64 KiB per level.
-pub const STACK_SIZE: usize = MAX_AST_DEPTH * (64 << 10);
+pub(crate) const MAX_AST_DEPTH: usize = 1_000;
 
 /// The AST of `code` in the shape and with the UTF-16 offsets of `svelte/compiler`'s modern
 /// `parse`, or `None` when rsvelte rejects the source or the AST nests too deeply.
@@ -131,6 +128,7 @@ fn depth(json: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deep_stack::DeepStack;
 
     #[test]
     fn depth_ignores_brackets_in_strings() {
@@ -167,15 +165,10 @@ mod tests {
     #[test]
     fn an_ast_nested_too_deeply_is_rejected() {
         let sum = |terms: usize| format!("{{{}}}", vec!["a"; terms].join("+"));
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(move || {
-                assert!(parse_to_value(&sum(900)).is_some());
-                assert!(parse_to_value(&sum(1_100)).is_none());
-                assert!(parse_to_value(&sum(100_000)).is_none());
-            })
-            .expect("a thread")
-            .join()
-            .expect("no panic");
+        DeepStack::new(1).expect("a thread").run(|| {
+            assert!(parse_to_value(&sum(900)).is_some());
+            assert!(parse_to_value(&sum(1_100)).is_none());
+            assert!(parse_to_value(&sum(100_000)).is_none());
+        });
     }
 }
