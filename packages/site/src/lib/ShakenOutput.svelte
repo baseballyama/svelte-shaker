@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { ShakeOutput, Files } from './engine';
-  import { diffLines, hasChanges, type DiffLine } from './diff';
+  import { collapse, diffLines, hasChanges, type DiffLine } from './diff';
 
   let {
     files,
@@ -20,7 +20,7 @@
     for (const name of fileNames) {
       const after = result.shaken[name];
       if (after === undefined) continue;
-      const lines = diffLines(files[name]!, after);
+      const lines = collapse(diffLines(files[name]!, after));
       const dropped = result.dropped.includes(name);
       out.push({ name, lines, changed: hasChanges(lines), dropped });
     }
@@ -30,21 +30,21 @@
 
 <section class="col">
   <div class="col-head">
-    <span class="mono-label">shaken output</span>
+    <h3>After</h3>
     <span class="legend"
-      ><i class="sw del"></i>removed <i class="sw add"></i>added</span
+      ><i class="sw del"></i>Removed <i class="sw add"></i>Added</span
     >
   </div>
   <div class="out">
     {#if result?.error}
-      <div class="empty">Fix the error above to see the shaken output.</div>
+      <div class="empty">Fix the error above to see the result.</div>
     {:else}
       {#each diffs as fd (fd.name)}
         <div class="file" class:dim={!fd.changed && !fd.dropped}>
           <div class="file-name">
             {#if fd.dropped}<s>{fd.name}</s><span class="droptag"
-                >dropped from the bundle</span
-              >{:else}{fd.name}{#if !fd.changed}<span class="nochange">· unchanged</span
+                >not in the bundle</span
+              >{:else}{fd.name}{#if !fd.changed}<span class="nochange">unchanged</span
                 >{/if}{/if}
           </div>
           {#if !fd.dropped}
@@ -79,7 +79,7 @@
 
 <style>
   .col {
-    border: 1px solid var(--line);
+    border: 3px solid var(--outline);
     border-radius: var(--r);
     background: var(--panel);
     display: flex;
@@ -88,13 +88,14 @@
     overflow: hidden;
   }
   .col-head {
+    min-height: 52px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
     padding: 9px 14px;
-    border-bottom: 1px solid var(--line);
-    background: var(--bg-1);
+    border-bottom: 3px solid var(--outline);
+    background: var(--steel);
   }
   .legend {
     font-size: 12.5px;

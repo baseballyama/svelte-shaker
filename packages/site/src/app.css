@@ -1,53 +1,55 @@
-@import url('https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;700;800&family=JetBrains+Mono:wght@400;500&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;700;800&family=Fira+Mono&display=swap');
 
-/* Light (default). Minimal, Svelte/Rollup-warm — one accent (Svelte orange). */
+/* Colors come from the mascot: maroon outline, Svelte orange, amber sparks, steel shaker. */
 :root {
+  color-scheme: light;
   --bg: #ffffff;
-  --bg-1: #fafaf8;
+  --bg-1: #f5f6fa;
   --panel: #ffffff;
-  --line: #ececea;
-  --line-2: #d8d8d3;
-  --ink: #191916;
-  --ink-dim: #45453f;
-  --ink-faint: #5d5d54;
-  --accent: #ff3e00;
-  --accent-deep: #d33300;
-  /* readable orange for inline code / small text (AA on white); brand orange
-     stays for large/decorative use. */
-  --code-fg: #c5330b;
-  --accent-bg: rgba(255, 62, 0, 0.07);
-  --del: #c92a2a;
-  --del-bg: rgba(201, 42, 42, 0.08);
-  --add: #2b8a3e;
-  --add-bg: rgba(43, 138, 62, 0.09);
-  --head-bg: rgba(255, 255, 255, 0.82);
-  --sel-fg: var(--accent-deep);
-  --sans: 'Hanken Grotesk', system-ui, -apple-system, sans-serif;
-  --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace;
-  --display: var(--sans);
-  --r: 8px;
+  --steel: #dfe2ec;
+  --steel-deep: #8f95ad;
+  --outline: #4a0f06;
+  --ink: #3a0c05;
+  --ink-dim: #6b4a44;
+  --ink-faint: #785b55;
+  --line: #dfe2ec;
+  --line-2: #cdd1de;
+  --accent: #ff4a00;
+  --on-accent: #2b0803;
+  --link: #b83200;
+  --amber: #ffab1a;
+  --amber-soft: #ffedc7;
+  --dead: #8a4b00;
+  --del: #b3261e;
+  --del-bg: #fdeceb;
+  --add: #256b36;
+  --add-bg: #e9f6ec;
+  --sans: 'Baloo 2', system-ui, sans-serif;
+  --mono: 'Fira Mono', ui-monospace, Menlo, monospace;
+  --r: 18px;
 }
 
-/* Dark. Same orange, warmer/brighter for contrast on near-black. */
 :root[data-theme='dark'] {
-  --bg: #0d0f0e;
-  --bg-1: #121513;
-  --panel: #101311;
-  --line: #232826;
-  --line-2: #363c37;
-  --ink: #ecede8;
-  --ink-dim: #b4bab0;
-  --ink-faint: #929991;
-  --accent: #ff5a2c;
-  --accent-deep: #ff7a52;
-  --code-fg: #ff8a5c;
-  --accent-bg: rgba(255, 90, 44, 0.13);
-  --del: #ff6b6b;
-  --del-bg: rgba(255, 107, 107, 0.1);
-  --add: #51cf66;
-  --add-bg: rgba(81, 207, 102, 0.1);
-  --head-bg: rgba(13, 15, 14, 0.8);
-  --sel-fg: #fff;
+  color-scheme: dark;
+  --bg: #23263a;
+  --bg-1: #2b2f46;
+  --panel: #2b2f46;
+  --steel: #3d4260;
+  --steel-deep: #8f95ad;
+  --outline: #a9afc9;
+  --ink: #f6f3f2;
+  --ink-dim: #cdd0df;
+  --ink-faint: #b3b7cb;
+  --line: #4a5072;
+  --line-2: #5b6186;
+  --accent: #ff5a17;
+  --link: #ffab7d;
+  --amber-soft: #5a4326;
+  --dead: #ffd48a;
+  --del: #ff9d96;
+  --del-bg: #4a2b3b;
+  --add: #8fe0a2;
+  --add-bg: #2a4646;
 }
 
 * {
@@ -56,7 +58,6 @@
 
 html {
   -webkit-text-size-adjust: 100%;
-  scrollbar-color: var(--line-2) transparent;
 }
 
 body {
@@ -64,48 +65,36 @@ body {
   background: var(--bg);
   color: var(--ink);
   font-family: var(--sans);
-  font-size: 16px;
-  line-height: 1.65;
-  -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
-  transition:
-    background 0.2s ease,
-    color 0.2s ease;
+  font-size: 18px;
+  font-weight: 500;
+  line-height: 1.5;
 }
 
 ::selection {
-  background: var(--accent-bg);
-  color: var(--sel-fg);
+  background: var(--amber);
+  color: #3a0c05;
 }
 
-::-webkit-scrollbar {
-  width: 9px;
-  height: 9px;
-}
-::-webkit-scrollbar-thumb {
-  background: var(--line-2);
-  border-radius: 6px;
-  border: 2px solid transparent;
-  background-clip: content-box;
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
 }
 
 a {
-  color: var(--accent);
-  text-decoration: none;
-}
-a:hover {
-  text-decoration: underline;
+  color: var(--link);
   text-underline-offset: 3px;
 }
 
 h1,
 h2,
 h3 {
-  font-family: var(--display);
-  font-weight: 700;
-  letter-spacing: -0.02em;
   margin: 0;
-  color: var(--ink);
+  font-weight: 800;
+  line-height: 1.1;
+}
+
+h3 {
+  font-size: 17px;
 }
 
 button {
@@ -117,13 +106,4 @@ code,
 pre,
 textarea {
   font-family: var(--mono);
-}
-
-.mono-label {
-  font-family: var(--mono);
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--ink-faint);
 }

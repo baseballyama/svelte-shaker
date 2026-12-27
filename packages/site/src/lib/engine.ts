@@ -2,7 +2,6 @@
 // map, then measures the result by compiling the *reachable* components with
 // svelte/compiler and summing bytes — so the bundle-size win is real, not faked.
 import {
-  svelteShaker,
   svelteShakerWithMono,
   analyze,
   type ComponentId,
@@ -18,22 +17,13 @@ export interface Sizes {
   modules: number;
 }
 
-export interface Eliminated {
-  propsFolded: number; // dropped from $props() + folded to a constant
-  propsNarrowed: number; // value-set narrowed (kept, dead arms removed)
-  deadBranches: number; // {#if} chains removed
-  cssRules: number; // <style> rules removed
-  componentsDropped: number; // child modules no longer reachable
-  bailed: string[]; // components left untouched (with reason)
-}
-
 export interface ShakeOutput {
   shaken: Files; // shaken source per original file
   variants: { id: string; code: string }[]; // monomorphization specialized modules
   dropped: string[]; // files reachable before but not after — gone from the bundle
   before: Sizes;
   after: Sizes;
-  eliminated: Eliminated;
+  bailed: string[]; // components left untouched (with reason)
   error?: string;
 }
 
@@ -63,7 +53,7 @@ function makeResolve(keys: () => Set<string>) {
 
 // ---- public API ------------------------------------------------------
 
-export async function shake(files: Files, l2: boolean): Promise<ShakeOutput> {
+export async function shake(files: Files): Promise<ShakeOutput> {
   const resolve = makeResolve(() => new Set(Object.keys(files)));
   const readFile = (id: ComponentId) => {
     const code = files[id];
@@ -74,20 +64,13 @@ export async function shake(files: Files, l2: boolean): Promise<ShakeOutput> {
   try {
     const { plans } = await analyze(ENTRY, resolve, readFile);
 
-    let shaken: Files;
-    const variants: { id: string; code: string }[] = [];
-    if (l2) {
-      const out = await svelteShakerWithMono(ENTRY, resolve, readFile, {
-        enabled: true,
-        maxVariants: 16,
-        minSavings: 0,
-      });
-      shaken = out.files;
-      for (const v of out.mono.variants.values())
-        variants.push({ id: v.id, code: v.code });
-    } else {
-      shaken = await svelteShaker(ENTRY, resolve, readFile);
-    }
+    const out = await svelteShakerWithMono(ENTRY, resolve, readFile, {
+      enabled: true,
+      maxVariants: 16,
+      minSavings: 0,
+    });
+    const shaken = out.files;
+    const variants = [...out.mono.variants.values()].map(({ id, code }) => ({ id, code }));
 
     const before = measure(files, {});
     const afterMap: Files = { ...shaken };
@@ -97,8 +80,10 @@ export async function shake(files: Files, l2: boolean): Promise<ShakeOutput> {
     const afterLive = reachable(afterMap);
     const dropped = [...reachable(files)].filter((id) => !afterLive.has(id));
 
-    const eliminated = summarize(files, shaken, plans, before, after);
-    return { shaken, variants, dropped, before, after, eliminated };
+    const bailed = [...plans.values()]
+      .filter((plan) => plan.bail)
+      .map((plan) => `${short(plan.id)} (${plan.reasons[0] ?? 'unsafe'})`);
+    return { shaken, variants, dropped, before, after, bailed };
   } catch (err) {
     const empty: Sizes = { js: 0, css: 0, modules: 0 };
     return {
@@ -107,7 +92,7 @@ export async function shake(files: Files, l2: boolean): Promise<ShakeOutput> {
       dropped: [],
       before: empty,
       after: empty,
-      eliminated: blankEliminated(),
+      bailed: [],
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -194,71 +179,6 @@ function walk(node: any, visit: (n: any) => void): void {
     if (Array.isArray(v)) for (const c of v) walk(c, visit);
     else if (v && typeof v === 'object' && typeof v.type === 'string')
       walk(v, visit);
-  }
-}
-
-// ---- "what was eliminated" summary -----------------------------------
-
-function summarize(
-  before: Files,
-  after: Files,
-  plans: Map<string, any>,
-  bSize: Sizes,
-  aSize: Sizes,
-): Eliminated {
-  const e = blankEliminated();
-  for (const plan of plans.values()) {
-    if (plan.bail) {
-      e.bailed.push(`${short(plan.id)} (${plan.reasons[0] ?? 'unsafe'})`);
-      continue;
-    }
-    e.propsFolded += plan.constFold?.size ?? 0;
-    e.propsNarrowed += plan.narrow?.size ?? 0;
-  }
-  for (const id of Object.keys(before)) {
-    const a = after[id];
-    if (a === undefined) continue;
-    e.deadBranches += countNodes(before[id]!, 'IfBlock') - countNodes(a, 'IfBlock');
-    e.cssRules += cssRuleCount(before[id]!) - cssRuleCount(a);
-  }
-  e.deadBranches = Math.max(0, e.deadBranches);
-  e.cssRules = Math.max(0, e.cssRules);
-  e.componentsDropped = Math.max(0, bSize.modules - aSize.modules);
-  return e;
-}
-
-function blankEliminated(): Eliminated {
-  return {
-    propsFolded: 0,
-    propsNarrowed: 0,
-    deadBranches: 0,
-    cssRules: 0,
-    componentsDropped: 0,
-    bailed: [],
-  };
-}
-
-function countNodes(code: string, type: string): number {
-  let n = 0;
-  try {
-    const ast: any = parse(code, { modern: true });
-    walk(ast.fragment, (node: any) => {
-      // count only chain heads, not `{:else if}` continuations
-      if (node?.type === type && !node.elseif) n += 1;
-    });
-  } catch {
-    /* ignore */
-  }
-  return n;
-}
-
-function cssRuleCount(code: string): number {
-  try {
-    const ast: any = parse(code, { modern: true });
-    return (ast.css?.children ?? []).filter((c: any) => c.type === 'Rule')
-      .length;
-  } catch {
-    return 0;
   }
 }
 
