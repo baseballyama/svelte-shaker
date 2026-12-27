@@ -1,9 +1,8 @@
-//! Chatty-protocol Round 2: `ShakeSession` — the native full-shake session.
+//! `ShakeSession` — the native full-shake session.
 //!
 //! Two stages, so a Svelte AST never crosses the JS boundary:
-//!  1. `parse` parses every file with rsvelte ONCE, keeps its AST (as the
-//!     svelte/compiler-shaped JSON the engine reads), and returns the Round-1
-//!     `parseFiles` facts so JS can resolve module edges.
+//!  1. `parse` parses every file with rsvelte ONCE and keeps its AST (as the
+//!     svelte/compiler-shaped JSON the engine reads).
 //!  2. `shake({ edges, entries, escaped, mono, forceBail })` runs the whole-program
 //!     shake + monomorphization over the retained ASTs through the environment-free
 //!     engine-rs cores, and returns only the edits (`{ files: { id: code },
@@ -20,51 +19,33 @@
 //!    files is the AUTHORITY; a residual failure is fed back as `forceBail`. Kept
 //!    in JS on purpose — svelte/compiler, not rsvelte, decides what is valid.
 
-use std::collections::HashSet;
-
 use napi_derive::napi;
-use rsvelte_core::ast::arena::with_serialize_arena;
-use rsvelte_core::compiler::{compile, CompileOptions, CssMode, GenerateMode};
-use rsvelte_core::{parse, Allocator, ParseOptions};
+use rayon::prelude::*;
+use rsvelte_svelte_compile::{compile, CompileOptions, Target};
 use serde_json::{json, Map, Value};
 use svelte_shaker_engine::{shake_program_with_mono_value, MonoOptions, ShakeFile};
 
-use crate::parse_files::facts_from_root;
-use crate::{parse_json, take_array};
-use crate::utf16::{convert_positions_to_utf16, Utf8ToUtf16};
+use crate::parse::{parse_to_value, parses, STACK_SIZE};
 
 /// How many times the inner cascade re-runs after force-bailing unparseable output
 /// before falling back to a whole-program no-op. MUST equal the JS
 /// `MAX_REVERT_ITERATIONS` (src/revert-cascade.ts) so the two converge identically.
 const MAX_REVERT_ITERATIONS: usize = 3;
 
-/// The monomorphization net-win gate's per-module compiled-byte size proxy, computed
-/// FULLY IN RUST with rsvelte — the same client codegen `@rsvelte/compiler`'s
-/// `compile_client` exposes, so the native engine never calls back into a JS compiler
-/// for it (the whole point of the native path). `None` on a compile error (an
-/// un-sizable module makes the gate decline the child, never bloat).
-///
-/// The gate must decide IDENTICALLY across the TS and native engines (parity is
-/// test-gated), so this MUST match what the JS side measures: the JS engines call
-/// `@rsvelte/compiler` `compile_client(source, id).js.length`, a UTF-16 code-unit
-/// count over the SAME rsvelte rev this crate is pinned to. We mirror `compile_client`
-/// exactly (only `generate` / `name` / `css` overridden) and count UTF-16 units so the
-/// byte proxy is identical to the JS `.length`.
+/// The monomorphization net-win gate's per-module compiled-byte size proxy: the length of
+/// rsvelte's client output in UTF-16 code units. `None` on a compile error (an un-sizable
+/// module makes the gate decline the child, never bloat).
 fn own_size(id: &str, source: &str) -> Option<f64> {
     let options = CompileOptions {
-        generate: GenerateMode::Client,
-        name: Some(id.to_string()),
-        css: CssMode::External,
+        filename: id.to_string(),
+        generate: Target::Client,
         ..Default::default()
     };
-    // `compile` runs the full analyze+transform+codegen pipeline; a panic anywhere in
-    // it (a compiler bug on some input shape) must NOT abort the Node process. Catch it
-    // and treat the module as un-sizable — the gate then declines that child, never
-    // bloat, exactly like a normal compile error. `AssertUnwindSafe`: on a caught unwind
-    // the result is discarded and only the by-value source/options are read again, so no
-    // torn state escapes.
+    // A panic (a compiler bug on some input shape) must not fail the whole shake. Treat the
+    // module as un-sizable, exactly like a compile error. `AssertUnwindSafe`: on a caught
+    // unwind the result is discarded and the source is only read again.
     let compiled =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile(source, options)));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile(source, &options)));
     match compiled {
         Ok(Ok(result)) => Some(result.js.code.encode_utf16().count() as f64),
         _ => None, // compile error OR panic -> un-sizable
@@ -76,40 +57,14 @@ fn own_size(id: &str, source: &str) -> Option<f64> {
 struct StoredFile {
     id: String,
     code: String,
+    /// `Value::Null` when rsvelte cannot parse the file: the engine then skips it.
     ast: Value,
 }
 
-/// Serialize a parsed `Root` to the svelte/compiler-shaped JSON with UTF-16 offsets
-/// — the same shape (and encoding) `parse_to_ast_value` produces, but reusing an
-/// already-parsed `Root` so the Session parses each file only once. `Value::Null`
-/// on a serialize failure (the engine then treats the file as unparseable).
-fn root_to_ast_value(root: &rsvelte_core::ast::Root, code: &str) -> Value {
-    let mut value = match serde_json::to_value(root) {
-        Ok(value) => value,
-        Err(_) => return Value::Null,
-    };
-    if !code.is_ascii() {
-        let conv = Utf8ToUtf16::new(code);
-        convert_positions_to_utf16(&mut value, &conv);
-    }
-    value
-}
-
-/// Whether `emitted` (one file's shaken output) still parses as valid Svelte via
-/// rsvelte. Mirrors the JS `unparseableIds` per-file check.
-fn reparses(code: &str) -> bool {
-    let allocator = Allocator::default();
-    parse(code, &allocator, ParseOptions::default()).is_ok()
-}
-
-/// Parse + serialize a batch of `{ id, code }` inputs across cores, preserving input
-/// order (`into_par_iter().collect()` keeps it — the shake iterates `self.files` in
-/// program order). Returns each file's retained form plus its Round-1 facts JSON.
-/// Thread-safe: each file's `Root` and its serialize arena stay on one worker thread,
-/// and `SERIALIZE_ARENA` is a thread_local installed/restored per
-/// `with_serialize_arena` call, so the fan-out shares no mutable state.
-fn parse_batch(files: Vec<Value>) -> Vec<(StoredFile, Value)> {
-    let build = |mut f: Value| -> (StoredFile, Value) {
+/// Parse a batch of `{ id, code }` inputs across cores, preserving input order
+/// (`into_par_iter().collect()` keeps it — the shake iterates `self.files` in program order).
+fn parse_batch(files: Vec<Value>) -> Vec<StoredFile> {
+    let build = |mut f: Value| -> StoredFile {
         // The input object is owned and discarded after this call. Move both strings
         // out of its Value slots so parse+retain never duplicates whole-program
         // source merely to cross from the JSON envelope into StoredFile.
@@ -119,27 +74,22 @@ fn parse_batch(files: Vec<Value>) -> Vec<(StoredFile, Value)> {
         };
         let id = take_string("id");
         let code = take_string("code");
-        // One parse feeds BOTH the retained shake AST and the Round-1 facts.
-        let allocator = Allocator::default();
-        match parse(&code, &allocator, ParseOptions::default()) {
-            Ok(root) => {
-                let (ast, facts) = with_serialize_arena(&root.arena, || {
-                    (root_to_ast_value(&root, &code), facts_from_root(&id, &root))
-                });
-                (StoredFile { id, code, ast }, facts.into_json())
-            }
-            Err(_) => {
-                // A file the engine cannot parse contributes nothing to the shake
-                // (its AST is Null → the engine skips it, sound under-shake).
-                let facts = json!({
-                    "id": id.clone(), "imports": [], "renderedTags": [], "memberTags": [], "parseError": true
-                });
-                (StoredFile { id, code, ast: Value::Null }, facts)
-            }
-        }
+        let ast = parse_to_value(&code).unwrap_or(Value::Null);
+        StoredFile { id, code, ast }
     };
-    use rayon::prelude::*;
     files.into_par_iter().map(build).collect()
+}
+
+fn take_array(input: &mut Value, key: &str) -> Vec<Value> {
+    match input.get_mut(key).map(Value::take) {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    }
+}
+
+fn parse_json(input_json: String, context: &str) -> napi::Result<Value> {
+    serde_json::from_str(&input_json)
+        .map_err(|e| napi::Error::from_reason(format!("{context}: {e}")))
 }
 
 #[napi]
@@ -148,24 +98,23 @@ pub struct ShakeSession {
     /// the mono variant ids key off the first caller — so order must match the JS
     /// program input for byte-identical output).
     files: Vec<StoredFile>,
-}
-
-impl Default for ShakeSession {
-    fn default() -> Self {
-        ShakeSession { files: Vec::new() }
-    }
+    /// Every walk over an AST runs here, on a stack that holds the deepest one retained.
+    pool: rayon::ThreadPool,
 }
 
 #[napi]
 impl ShakeSession {
     #[napi(constructor)]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new() -> napi::Result<Self> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .stack_size(STACK_SIZE)
+            .build()
+            .map_err(|e| napi::Error::from_reason(format!("session: thread pool: {e}")))?;
+        Ok(ShakeSession { files: Vec::new(), pool })
     }
 
-    /// Parse + retain every file (replacing any previously retained set), and return
-    /// the Round-1 `parseFiles` facts (same shape as the stateless
-    /// [`crate::parse_files`] export). `input_json` is `{ files: [{ id, code }] }`.
+    /// Parse + retain every file, replacing any previously retained set. `input_json` is
+    /// `{ files: [{ id, code }] }`; returns `{ files: [{ id, parseError }] }`.
     // `catch_unwind`: a panic in rsvelte parse (or serialization) becomes a JS
     // exception instead of aborting the Node process — the JS driver then degrades to
     // the JS engine rather than crashing the build.
@@ -173,49 +122,14 @@ impl ShakeSession {
     pub fn parse(&mut self, input_json: String) -> napi::Result<String> {
         let mut input = parse_json(input_json, "session.parse: input")?;
         let files = take_array(&mut input, "files");
-
-        let results = parse_batch(files);
-        self.files.clear();
-        self.files.reserve(results.len());
-        let mut facts_out = Vec::with_capacity(results.len());
-        for (stored, facts) in results {
-            self.files.push(stored);
-            facts_out.push(facts);
-        }
-
-        serde_json::to_string(&json!({ "files": facts_out }))
-            .map_err(|e| napi::Error::from_reason(format!("session.parse: serialize: {e}")))
-    }
-
-    /// Additive parse for the incremental crawl (chatty Round 1): parse + retain only
-    /// the files whose id is not already retained (dedup guards a caller re-sending a
-    /// file seen in an earlier round), append them in input order, and return facts
-    /// for the NEWLY parsed files only — the caller already holds facts for anything
-    /// it sent before. `input_json` is `{ files: [{ id, code }] }`.
-    #[napi(catch_unwind)]
-    pub fn parse_more(&mut self, input_json: String) -> napi::Result<String> {
-        let mut input = parse_json(input_json, "session.parseMore: input")?;
-        let files = take_array(&mut input, "files");
-
-        let existing: HashSet<&str> = self.files.iter().map(|f| f.id.as_str()).collect();
-        let fresh: Vec<Value> = files
-            .into_iter()
-            .filter(|f| {
-                f.get("id").and_then(Value::as_str).map(|id| !existing.contains(id)).unwrap_or(false)
-            })
+        self.files = self.pool.install(|| parse_batch(files));
+        let parsed: Vec<Value> = self
+            .files
+            .iter()
+            .map(|f| json!({ "id": f.id, "parseError": f.ast.is_null() }))
             .collect();
-        drop(existing);
-
-        let results = parse_batch(fresh);
-        self.files.reserve(results.len());
-        let mut facts_out = Vec::with_capacity(results.len());
-        for (stored, facts) in results {
-            self.files.push(stored);
-            facts_out.push(facts);
-        }
-
-        serde_json::to_string(&json!({ "files": facts_out }))
-            .map_err(|e| napi::Error::from_reason(format!("session.parseMore: serialize: {e}")))
+        serde_json::to_string(&json!({ "files": parsed }))
+            .map_err(|e| napi::Error::from_reason(format!("session.parse: serialize: {e}")))
     }
 
     /// Whole-program shake + monomorphization over the retained ASTs. `config_json`
@@ -229,7 +143,13 @@ impl ShakeSession {
     // never a Node abort.
     #[napi(catch_unwind)]
     pub fn shake(&self, config_json: String) -> napi::Result<String> {
-        let mut config = parse_json(config_json, "session.shake: config")?;
+        let config = parse_json(config_json, "session.shake: config")?;
+        self.pool.install(|| self.shake_retained(config))
+    }
+}
+
+impl ShakeSession {
+    fn shake_retained(&self, mut config: Value) -> napi::Result<String> {
         let opts = MonoOptions::from_value(config.get("mono").unwrap_or(&Value::Null));
 
         // Borrow the retained ASTs into the core's `files` slice — no full-program AST
@@ -308,7 +228,7 @@ impl ShakeSession {
         let mut failed = Vec::new();
         for f in &self.files {
             match files.get(&f.id).and_then(Value::as_str) {
-                Some(code) if code != f.code && !reparses(code) => failed.push(f.id.clone()),
+                Some(code) if code != f.code && !parses(code) => failed.push(f.id.clone()),
                 _ => {}
             }
         }
@@ -318,5 +238,13 @@ impl ShakeSession {
     fn finish(&self, result: Value) -> napi::Result<String> {
         serde_json::to_string(&result)
             .map_err(|e| napi::Error::from_reason(format!("session.shake: serialize: {e}")))
+    }
+}
+
+impl Drop for ShakeSession {
+    /// Dropping an AST recurses over it too.
+    fn drop(&mut self) {
+        let files = std::mem::take(&mut self.files);
+        self.pool.install(|| drop(files));
     }
 }

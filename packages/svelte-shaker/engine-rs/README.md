@@ -9,7 +9,7 @@ boundary. Every slice is pinned against the TypeScript engine by a differential 
 
 ## Design
 
-**Self-contained — no `rsvelte_core` build dependency.** The crate analyzes a
+**Self-contained — no rsvelte build dependency.** The crate analyzes a
 Svelte component AST handed in as a **`serde_json::Value`** (the modern parse
 shape); the caller parses and passes the AST in. So this crate needs only
 `serde_json` (plus `ryu-js` for spec-exact number printing and `rayon` for the

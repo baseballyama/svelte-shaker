@@ -2,9 +2,8 @@
 //!
 //! A typed, owned view of the template STRUCTURE, built by [`from_value`] from the
 //! svelte/compiler-shaped JSON `Value` the engine consumes. There is no direct
-//! `rsvelte Root → IR` converter: the native path serializes rsvelte's `Root` to that
-//! same `Value` form (`engine-scan-native/src/session.rs` `root_to_ast_value`) and
-//! then calls `from_value`. It replaces the per-fixpoint-round re-walking of the
+//! rsvelte-tree → IR converter: the native path turns rsvelte's tree into that same `Value`
+//! form (`engine-scan-native/src/parse.rs` `parse_to_value`) and then calls `from_value`. It replaces the per-fixpoint-round re-walking of the
 //! `Value` template in the dead-branch scan (`compute_fold_spans_ir`) and
 //! `build_model`'s binder / escape reads with a fast typed walk; the rest of the
 //! engine (shake_body, css, eval) still reads the `Value`.
@@ -14,14 +13,12 @@
 //! things the engine reads that are NOT template structure stay as `serde_json::Value`
 //! sub-trees, unchanged:
 //!  - JS EXPRESSIONS (a `{#if}` test, an attribute `{expr}`, the instance `<script>`)
-//!    — rsvelte exposes them only via `as_json()`, and the engine's `eval.rs` /
-//!    import / prop analysis already reads that ESTree JSON. Keeping them Value leaves
+//!    — the engine's `eval.rs` / import / prop analysis already reads that ESTree JSON. Keeping them Value leaves
 //!    `eval.rs` untouched and its existing pins intact. These Values are small.
 //!  - CSS (`<style>`) — `css.rs` reads it as Value; small (one block per file).
 //!
-//! Every node carries its source `span`, byte-for-byte the offsets the transform
-//! edits against (UTF-16 units, matching svelte/compiler and rsvelte's remapped
-//! output — already pinned by the scan_via_value AST oracle).
+//! An `{#if}` carries its source `span`, the offsets the transform edits against (UTF-16
+//! units, as in svelte/compiler's AST).
 //!
 //! ## Fallback discipline ([`Node::OtherTag`], [`Attribute::Other`])
 //!
@@ -64,8 +61,8 @@ pub struct Fragment {
 /// are kept as `Value` (see the module docs).
 #[derive(Clone, Debug)]
 pub enum Node {
-    Text(Text),
-    Comment(Span),
+    Text,
+    Comment,
 
     /// `<Local …/>` or `<ns.X …/>` — a rendered component. `name` is the tag.
     Component(Element),
@@ -116,19 +113,10 @@ pub enum Node {
     SnippetBlock(Box<SnippetBlock>),
 }
 
-#[derive(Clone, Debug)]
-pub struct Text {
-    pub span: Span,
-    /// The literal text (`data`), needed to tell whitespace-only nodes apart.
-    pub data: String,
-}
-
-/// An element-like node: a tag name, attributes, and child fragment. Covers
+/// An element-like node: attributes and child fragment. Covers
 /// `Component` / `RegularElement` / the special elements / `<svelte:options>`.
 #[derive(Clone, Debug)]
 pub struct Element {
-    pub span: Span,
-    pub name: String,
     pub attributes: Vec<Attribute>,
     pub fragment: Fragment,
 }
@@ -137,7 +125,6 @@ pub struct Element {
 /// dynamic expression (`this={expr}` / the tag expression).
 #[derive(Clone, Debug)]
 pub struct DynamicElement {
-    pub span: Span,
     pub expr: Value,
     pub attributes: Vec<Attribute>,
     pub fragment: Fragment,
@@ -146,14 +133,12 @@ pub struct DynamicElement {
 /// A tag carrying a single JS expression, kept as Value (`{expr}`, `{@html expr}`, …).
 #[derive(Clone, Debug)]
 pub struct Expr {
-    pub span: Span,
     pub expr: Value,
 }
 
 /// A JS-carrying tag the engine handles only by generic walk: the raw node Value.
 #[derive(Clone, Debug)]
 pub struct OtherTag {
-    pub span: Span,
     pub node: Value,
 }
 
@@ -180,7 +165,6 @@ pub struct IfBlock {
 /// `{#each expression as context, index (key)}…{:else}…{/each}`.
 #[derive(Clone, Debug)]
 pub struct EachBlock {
-    pub span: Span,
     pub expression: Value,
     pub context: Option<Value>,
     pub index: Option<String>,
@@ -192,7 +176,6 @@ pub struct EachBlock {
 /// `{#await expression}…{:then value}…{:catch error}…{/await}`.
 #[derive(Clone, Debug)]
 pub struct AwaitBlock {
-    pub span: Span,
     pub expression: Value,
     pub value: Option<Value>,
     pub error: Option<Value>,
@@ -204,7 +187,6 @@ pub struct AwaitBlock {
 /// `{#key expression}…{/key}`.
 #[derive(Clone, Debug)]
 pub struct KeyBlock {
-    pub span: Span,
     pub expression: Value,
     pub fragment: Fragment,
 }
@@ -212,7 +194,6 @@ pub struct KeyBlock {
 /// `{#snippet name(params)}…{/snippet}`.
 #[derive(Clone, Debug)]
 pub struct SnippetBlock {
-    pub span: Span,
     /// The snippet name expression (an Identifier), kept as Value.
     pub expression: Value,
     pub parameters: Vec<Value>,
@@ -243,11 +224,9 @@ pub enum Attribute {
     Other(OtherTag),
 }
 
-/// A named attribute/directive: its `name` plus its raw `value`/`expression` Value.
+/// An attribute/directive: its raw `value`/`expression` Value.
 #[derive(Clone, Debug)]
 pub struct NamedAttr {
-    pub span: Span,
-    pub name: String,
     /// The attribute `value` (for `Attribute`/`Style`) or `expression` (for
     /// `Bind`/`Class`), kept as Value for the css / fold / escape reads.
     pub value: Value,
@@ -278,9 +257,6 @@ fn u32_at(node: &Value, key: &str) -> u32 {
 fn span_of(node: &Value) -> Span {
     Span { start: u32_at(node, "start"), end: u32_at(node, "end") }
 }
-fn name_of(node: &Value) -> String {
-    node.get("name").and_then(Value::as_str).unwrap_or("").to_string()
-}
 fn cloned(node: &Value, key: &str) -> Value {
     node.get(key).cloned().unwrap_or(Value::Null)
 }
@@ -304,13 +280,13 @@ fn opt_frag(node: &Value, key: &str) -> Option<Fragment> {
 }
 
 fn element_from(node: &Value) -> Element {
-    Element { span: span_of(node), name: name_of(node), attributes: attrs_from(node), fragment: frag_field(node, "fragment") }
+    Element { attributes: attrs_from(node), fragment: frag_field(node, "fragment") }
 }
 fn dynamic_from(node: &Value, expr_key: &str) -> DynamicElement {
-    DynamicElement { span: span_of(node), expr: cloned(node, expr_key), attributes: attrs_from(node), fragment: frag_field(node, "fragment") }
+    DynamicElement { expr: cloned(node, expr_key), attributes: attrs_from(node), fragment: frag_field(node, "fragment") }
 }
 fn expr_from(node: &Value, key: &str) -> Expr {
-    Expr { span: span_of(node), expr: cloned(node, key) }
+    Expr { expr: cloned(node, key) }
 }
 
 /// Convert a whole component AST (svelte/compiler JSON) into the IR. Only the template
@@ -321,11 +297,8 @@ pub fn from_value(ast: &Value) -> Root {
 
 fn node_from(node: &Value) -> Node {
     match ntype(node) {
-        "Text" => Node::Text(Text {
-            span: span_of(node),
-            data: node.get("data").and_then(Value::as_str).unwrap_or("").to_string(),
-        }),
-        "Comment" => Node::Comment(span_of(node)),
+        "Text" => Node::Text,
+        "Comment" => Node::Comment,
         "Component" => Node::Component(element_from(node)),
         "RegularElement" => Node::RegularElement(element_from(node)),
         "TitleElement" | "SlotElement" | "SvelteBody" | "SvelteDocument" | "SvelteFragment"
@@ -348,7 +321,6 @@ fn node_from(node: &Value) -> Node {
             raw: node.clone(),
         })),
         "EachBlock" => Node::EachBlock(Box::new(EachBlock {
-            span: span_of(node),
             expression: cloned(node, "expression"),
             context: opt_val(node, "context"),
             index: node.get("index").and_then(Value::as_str).map(str::to_string),
@@ -357,7 +329,6 @@ fn node_from(node: &Value) -> Node {
             fallback: opt_frag(node, "fallback"),
         })),
         "AwaitBlock" => Node::AwaitBlock(Box::new(AwaitBlock {
-            span: span_of(node),
             expression: cloned(node, "expression"),
             value: opt_val(node, "value"),
             error: opt_val(node, "error"),
@@ -366,22 +337,20 @@ fn node_from(node: &Value) -> Node {
             catch: opt_frag(node, "catch"),
         })),
         "KeyBlock" => Node::KeyBlock(Box::new(KeyBlock {
-            span: span_of(node),
             expression: cloned(node, "expression"),
             fragment: frag_field(node, "fragment"),
         })),
         "SnippetBlock" => Node::SnippetBlock(Box::new(SnippetBlock {
-            span: span_of(node),
             expression: cloned(node, "expression"),
             parameters: node.get("parameters").and_then(Value::as_array).cloned().unwrap_or_default(),
             body: frag_field(node, "body"),
         })),
         // Known JS-carrying tag the engine only generic-walks; its expression is
         // reached through the Value-walk delegation (see the fallback invariant).
-        "DeclarationTag" => Node::OtherTag(OtherTag { span: span_of(node), node: node.clone() }),
+        "DeclarationTag" => Node::OtherTag(OtherTag { node: node.clone() }),
         other => {
             debug_assert!(false, "ir: unknown template node type {other:?}");
-            Node::OtherTag(OtherTag { span: span_of(node), node: node.clone() })
+            Node::OtherTag(OtherTag { node: node.clone() })
         }
     }
 }
@@ -393,7 +362,7 @@ fn attrs_from(node: &Value) -> Vec<Attribute> {
         .unwrap_or_default()
 }
 fn named_attr(node: &Value, value_key: &str) -> NamedAttr {
-    NamedAttr { span: span_of(node), name: name_of(node), value: cloned(node, value_key) }
+    NamedAttr { value: cloned(node, value_key) }
 }
 fn attr_from(attr: &Value) -> Attribute {
     match ntype(attr) {
@@ -403,10 +372,10 @@ fn attr_from(attr: &Value) -> Attribute {
         "ClassDirective" => Attribute::Class(named_attr(attr, "expression")),
         "StyleDirective" => Attribute::Style(named_attr(attr, "value")),
         "OnDirective" | "UseDirective" | "TransitionDirective" | "AnimateDirective" | "LetDirective"
-        | "AttachTag" => Attribute::Other(OtherTag { span: span_of(attr), node: attr.clone() }),
+        | "AttachTag" => Attribute::Other(OtherTag { node: attr.clone() }),
         other => {
             debug_assert!(false, "ir: unknown attribute type {other:?}");
-            Attribute::Other(OtherTag { span: span_of(attr), node: attr.clone() })
+            Attribute::Other(OtherTag { node: attr.clone() })
         }
     }
 }
@@ -455,8 +424,8 @@ fn visit<F: FnMut(&Node)>(node: &Node, f: &mut F) {
         Node::KeyBlock(b) => walk(&b.fragment, f),
         Node::SnippetBlock(b) => walk(&b.body, f),
         // Leaves: no child fragment can hold a nested node.
-        Node::Text(_)
-        | Node::Comment(_)
+        Node::Text
+        | Node::Comment
         | Node::ExpressionTag(_)
         | Node::HtmlTag(_)
         | Node::ConstTag(_)
@@ -465,19 +434,6 @@ fn visit<F: FnMut(&Node)>(node: &Node, f: &mut F) {
         | Node::AttachTag(_)
         | Node::OtherTag(_) => {}
     }
-}
-
-/// Every rendered `<Component>` in source order, as `(tag name, span)` — the IR-walk
-/// equivalent of the engine's current `walk(fragment)` `Component` collection that
-/// backs `child_calls`. Used by the slice-(a) parity pin against the Value walk.
-pub fn component_tags(root: &Root) -> Vec<(String, Span)> {
-    let mut out = Vec::new();
-    walk(&root.fragment, &mut |node| {
-        if let Node::Component(e) = node {
-            out.push((e.name.clone(), e.span));
-        }
-    });
-    out
 }
 
 impl Node {
@@ -519,7 +475,7 @@ impl Node {
                 v
             }
             Node::OtherTag(o) => vec![&o.node],
-            Node::Text(_) | Node::Comment(_) | Node::Component(_) | Node::RegularElement(_)
+            Node::Text | Node::Comment | Node::Component(_) | Node::RegularElement(_)
             | Node::SpecialElement(_) | Node::SvelteOptions(_) => vec![],
         }
     }
@@ -544,7 +500,7 @@ impl Node {
             Node::AwaitBlock(b) => [&b.pending, &b.then, &b.catch].into_iter().flatten().collect(),
             Node::KeyBlock(b) => vec![&b.fragment],
             Node::SnippetBlock(b) => vec![&b.body],
-            Node::Text(_) | Node::Comment(_) | Node::ExpressionTag(_) | Node::HtmlTag(_)
+            Node::Text | Node::Comment | Node::ExpressionTag(_) | Node::HtmlTag(_)
             | Node::ConstTag(_) | Node::DebugTag(_) | Node::RenderTag(_) | Node::AttachTag(_)
             | Node::OtherTag(_) => vec![],
         }
@@ -589,8 +545,6 @@ mod tests {
         assert_eq!(root.fragment.nodes.len(), 3);
         match &root.fragment.nodes[0] {
             Node::Component(e) => {
-                assert_eq!(e.name, "Child");
-                assert_eq!(e.span, Span { start: 0, end: 9 });
                 assert_eq!(e.attributes.len(), 1);
             }
             _ => panic!("expected Component"),

@@ -72,8 +72,8 @@ import { isFoldableValue, type ComponentId, type ComponentPlan, type Literal } f
  *
  * INJECTED by the Shell so the environment-free engine holds no compiler: the Vite
  * plugin passes an rsvelte-backed sizer (`@rsvelte/compiler`'s `compile_client`),
- * and the native engine computes the SAME proxy in-process (`session::own_size`), so
- * all three engines' gates decide byte-for-byte alike (parity is test-gated). The
+ * and the native engine computes its own in-process (`session::own_size`, a newer
+ * rsvelte). The byte counts differ; tests pin that the decisions agree. The
  * default (`() => null`) sizes nothing, so an environment without a sizer simply
  * specializes nothing — sound, just unoptimized.
  */

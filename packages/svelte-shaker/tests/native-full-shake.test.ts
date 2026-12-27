@@ -19,13 +19,13 @@ import { assertCompiles, cleanTmp } from './diff';
 // as the TS `svelteShakerWithMono` — the audited, differential-SSR-tested reference.
 // The native path parses with rsvelte and shakes in-process through the engine-rs
 // cores, computing the monomorphization size proxy IN RUST (rsvelte's client codegen)
-// — nothing crosses back to a JS compiler. The TS reference measures the SAME proxy
-// with `@rsvelte/compiler` (`compile_client`), so the results are byte-identical. This
-// is the M2 gate: over the whole fixture/example/e2e corpus, native `files` AND its
+// — nothing crosses back to a JS compiler. The TS reference measures its proxy
+// with `@rsvelte/compiler`, whose older code generator gives other byte counts, so this
+// also pins that both proxies lead the gate to the same decision here. This is the M2
+// gate: over the whole fixture/example/e2e corpus, native `files` AND its
 // variant set must equal the TS engine, with monomorphization on and off.
 interface ShakeSession {
   parse: (inputJson: string) => string;
-  parseMore: (inputJson: string) => string;
   shake: (configJson: string) => string;
 }
 interface NativeAddon {
@@ -39,8 +39,7 @@ const MONO_ON: MonomorphizeOptions = { enabled: true, maxVariants: 8, minSavings
 const MONO_OFF: MonomorphizeOptions = { enabled: false, maxVariants: 8, minSavings: 0 };
 
 // The TS reference's size proxy, measured with `@rsvelte/compiler` — the JS-side
-// counterpart of the native engine's in-Rust `session::own_size`. Both compile the
-// same rsvelte rev, so the byte counts (and thus the gate decisions) match.
+// counterpart of the native engine's in-Rust `session::own_size`.
 const ownSize = tryLoadRsvelteOwnSize() ?? ((): number | null => null);
 
 /** `<childId>::v<n>` -> `<childId>?shaker_variant=<n>` (mirrors vite.ts). */
@@ -513,49 +512,42 @@ describe.skipIf(!addon)('native ShakeSession revert / parse-error semantics', ()
     ) as { files: { id: string; parseError: boolean }[] };
     expect(facts.files[0]!.parseError).toBe(true);
   });
-});
 
-describe.skipIf(!addon)('native ShakeSession incremental parseMore (chatty crawl)', () => {
-  it('parseMore appends only new files, skipping already-retained ids', () => {
-    const a = { id: '/A.svelte', code: "<script>import X from './X.svelte';</script><X />" };
-    const b = { id: '/B.svelte', code: '<p>no script</p>' };
+  // Running out of stack aborts the process, so a deeper AST must be refused up front.
+  it.each([
+    ['markup', '<div>'.repeat(5_000) + '</div>'.repeat(5_000)],
+    ['an expression', `<p>{${Array(5_000).fill('a').join('+')}}</p>`],
+  ])('reports a parse error for %s nested too deeply to walk', (_what, code) => {
     const session = new addon!.ShakeSession();
-    session.parse(JSON.stringify({ files: [a] }));
-    // Re-send A (must be skipped as already retained) plus the new B.
-    const more = JSON.parse(session.parseMore(JSON.stringify({ files: [a, b] }))) as {
-      files: { id: string }[];
-    };
-    // Only B is newly parsed, so only B's facts come back.
-    expect(more.files.map((f) => f.id)).toEqual(['/B.svelte']);
+    const parsed = JSON.parse(
+      session.parse(JSON.stringify({ files: [{ id: '/Deep.svelte', code }] })),
+    );
+    expect(parsed).toEqual({ files: [{ id: '/Deep.svelte', parseError: true }] });
   });
 
-  it('parse-all == parse + parseMore rounds (byte-identical shake) across the corpus', async () => {
-    for (const entry of entries) {
-      const input = await buildAnalyzeInput(entry, fsResolve, fsReadFile);
-      if (input.files.length < 2) continue; // nothing to split
-      const files = input.files.map((f) => ({ id: f.id, code: f.code }));
-      const config = {
-        edges: input.edges,
-        entries: input.entries,
-        escaped: input.escaped ?? [],
-        mono: MONO_OFF,
-        forceBail: [] as string[],
-      };
-      // Single-shot parse.
-      const one = new addon!.ShakeSession();
-      one.parse(JSON.stringify({ files }));
-      const single = JSON.parse(one.shake(JSON.stringify(config))) as Shaken;
-      // Incremental: split the SAME program-order list; the second round re-includes
-      // the first file to exercise the dedup skip. Order of retained files is
-      // preserved, so the shake must be byte-identical.
-      const mid = Math.max(1, Math.floor(files.length / 2));
-      const inc = new addon!.ShakeSession();
-      inc.parse(JSON.stringify({ files: files.slice(0, mid) }));
-      inc.parseMore(JSON.stringify({ files: [files[0]!, ...files.slice(mid)] }));
-      const incremental = JSON.parse(inc.shake(JSON.stringify(config))) as Shaken;
-      const label = entry.split('/fixtures/')[1] ?? entry.split('/packages/')[1] ?? entry;
-      expect(incremental.files, label).toEqual(single.files);
-    }
+  it('shakes a component whose AST nests hundreds of levels', () => {
+    const sum = Array(400).fill('a').join('+');
+    const code = `<script>let { a, b = 1 } = $props();</script><p>{${sum}}</p>{#if b === 2}gone{/if}`;
+    const app = "<script>import C from './C.svelte';</script><C a={Math.random()} />";
+    const session = new addon!.ShakeSession();
+    session.parse(
+      JSON.stringify({
+        files: [
+          { id: '/App.svelte', code: app },
+          { id: '/C.svelte', code },
+        ],
+      }),
+    );
+    const edge = {
+      from: '/App.svelte',
+      local: 'C',
+      to: '/C.svelte',
+    };
+    const out = JSON.parse(
+      session.shake(JSON.stringify({ edges: [edge], entries: ['/App.svelte'], escaped: [] })),
+    ) as Shaken;
+    expect(out.files['/C.svelte']).toContain(sum);
+    expect(out.files['/C.svelte']).not.toContain('gone');
   });
 });
 

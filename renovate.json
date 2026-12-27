@@ -29,8 +29,8 @@
       "groupName": "napi-rs"
     },
     {
-      "description": "rsvelte_core must stay on the same rsvelte release as the pinned @rsvelte/compiler (the mono size proxy needs byte-identical codegen), so both are bumped together by hand",
-      "matchPackageNames": ["rsvelte_core"],
+      "description": "rsvelte is pinned to a git revision and bumped by hand: a new one can change the AST the engine reads and the size proxy",
+      "matchPackageNames": ["rsvelte_svelte_compile"],
       "enabled": false
     },
     {

@@ -3,7 +3,7 @@
 //! the Rust port of analyze.ts's buildUsage/buildPlan/valueSetFor + dead.ts's
 //! decideChain/computeDeadSpans.  Validated by `plans == TS plans`.
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use hashbrown::{HashMap, HashSet};
 
 use crate::analyze::*;
@@ -391,8 +391,7 @@ pub(crate) type Plans = HashMap<String, ComponentPlan>;
 /// Stamp {@link MODULE_ESCAPE_REASON} on every model listed in the input's
 /// `escaped` array (analyze.ts §4.2 `stampModuleEscapes`): components with a
 /// consumer outside the `.svelte` graph.  Ids not in the program are ignored.  The
-/// single injection point `shake_program_with_mono_value` and
-/// `find_never_passed_props` share.
+/// single injection point of `shake_program_with_mono_value`.
 pub(crate) fn stamp_module_escapes(models: &mut [Model], input: &Value) {
     let escaped: HashSet<&str> = input
         .get("escaped")
@@ -412,7 +411,7 @@ pub(crate) fn stamp_module_escapes(models: &mut [Model], input: &Value) {
 }
 
 /// Stamp the bails that only the shake needs: nothing here makes a prop profile
-/// unknowable to [`find_never_passed_props`]. Mirrors analyze.ts `stampShakeOnlyBails`.
+/// unknowable to the TS engine's `findNeverPassedProps`. Mirrors analyze.ts `stampShakeOnlyBails`.
 ///  - A component whose code edits classes or attributes of its own markup. Folding a
 ///    prop can turn a dynamic attribute into a static one, from which Svelte concludes
 ///    that a selector never matches; the script would have made it match.
@@ -604,92 +603,4 @@ pub(crate) fn run_fixpoint(models: &[Model]) -> Plans {
         plans = next;
     }
     plans
-}
-
-/// Per-component props that NO call site in the program passes (explicit,
-/// `bind:`, spread, or body/`{#snippet}` content). The Rust counterpart of
-/// analyze.ts `findNeverPassedProps`: high-confidence only — bailed/escaped
-/// components and zero-call-site entries are skipped, and a prop is flagged only
-/// when EVERY site neither names it nor carries a spread that could set it. Takes
-/// the batched AnalyzeInput Value (files with embedded `ast`, edges) and returns
-/// `{ fileId: [{ name, start, end }] }`. Value-in/Value-out so a native (napi)
-/// caller never serializes the AST across a boundary.
-pub fn find_never_passed_props(input: &Value) -> Value {
-    // Group resolved edges by their owning file, holding each edge BY REFERENCE (the
-    // edges live in `input` for the whole call) so the whole edge set is not cloned.
-    let mut edges_by_from: HashMap<&str, Vec<&Value>> = HashMap::new();
-    for e in input.get("edges").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
-        if let Some(from) = e.get("from").and_then(Value::as_str) {
-            edges_by_from.entry(from).or_default().push(e);
-        }
-    }
-    // Per-file model building is pure and independent, so we fan it out across cores
-    // (it dominates the scan's wall-clock). The order of the resulting `Vec<Model>`
-    // is irrelevant — escapes are unioned and usage is keyed by id below — so this is
-    // purely a speedup, not a behavior change.
-    let files = input.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-    let build_one = |f: &Value| -> Option<Model> {
-        let id = f.get("id").and_then(Value::as_str)?;
-        let ast = f.get("ast").cloned().unwrap_or(Value::Null);
-        let empty = Vec::new();
-        let edges = edges_by_from.get(id).unwrap_or(&empty);
-        Some(build_model_full(id, ast, edges))
-    };
-    let mut models: Vec<Model> = {
-        use rayon::prelude::*;
-        files.par_iter().filter_map(build_one).collect()
-    };
-
-    // Program-wide escape bail (analyze.ts §4.1), same as the whole-program shake.
-    let mut escaped = HashSet::new();
-    for m in &models {
-        for id in &m.escaped {
-            escaped.insert(id.clone());
-        }
-    }
-    for m in &mut models {
-        if escaped.contains(&m.id) && !m.bail_reasons.iter().any(|r| r == ESCAPE_REASON) {
-            m.bail_reasons.push(ESCAPE_REASON.to_string());
-        }
-    }
-    // Consumers outside the `.svelte` graph escape too (analyze.ts §4.2), so a prop
-    // they pass is never mis-reported as never-passed.
-    stamp_module_escapes(&mut models, input);
-
-    // Every textual call site counts (no dead-span filtering): a prop passed only
-    // at a folded-away site is still author-written, so we do not flag it.
-    let usage = build_usage(&models, &HashMap::new());
-
-    let mut out = serde_json::Map::new();
-    for m in &models {
-        if !m.bail_reasons.is_empty() {
-            continue;
-        }
-        let props = match &m.props_info {
-            Some(p) if !p.props.is_empty() => &p.props,
-            _ => continue,
-        };
-        let sites = match usage.get(m.id.as_str()) {
-            Some(s) if !s.is_empty() => s,
-            _ => continue,
-        };
-        let mut arr: Vec<Value> = Vec::new();
-        for decl in props {
-            let maybe_passed = sites
-                .iter()
-                .any(|live| live.site.had_spread || live.site.explicit.contains_key(&decl.name));
-            if maybe_passed {
-                continue;
-            }
-            arr.push(json!({
-                "name": decl.name,
-                "start": off(&decl.property, "start"),
-                "end": off(&decl.property, "end")
-            }));
-        }
-        if !arr.is_empty() {
-            out.insert(m.id.clone(), Value::Array(arr));
-        }
-    }
-    Value::Object(out)
 }

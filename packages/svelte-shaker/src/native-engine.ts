@@ -11,12 +11,9 @@ import type { AnalyzeInput, ComponentId } from './ir.js';
 
 const require = createRequire(import.meta.url);
 
-/** The per-file facts JSON `ShakeSession.parse`/`parseMore` return (Round 1). */
-interface NativeFacts {
+/** One file of what `ShakeSession.parse` returns. */
+interface ParsedFile {
   id: string;
-  imports: { local: string; imported: string; source: string }[];
-  renderedTags: string[];
-  memberTags: string[];
   parseError: boolean;
 }
 
@@ -26,7 +23,6 @@ interface NativeFacts {
  * never calls back into a JS compiler. */
 interface ShakeSession {
   parse: (inputJson: string) => string;
-  parseMore: (inputJson: string) => string;
   shake: (configJson: string) => string;
 }
 
@@ -49,10 +45,10 @@ interface NativeEngine {
 export const EXPECTED_ENGINE_API_VERSION = 5;
 
 /** Whether a loaded module is a native addon this engine can drive: the right
- * compatibility generation AND the `ShakeSession` shape (`parse` + `parseMore` +
- * `shake`). An OLDER published `svelte-shaker-engine-scan-native` — one with no
- * `engineApiVersion`, a different generation, or predating `parseMore` — is REJECTED
- * so the caller degrades to JS instead of using an incompatible binary. */
+ * compatibility generation AND the `ShakeSession` shape (`parse` + `shake`).
+ * An OLDER published `svelte-shaker-engine-scan-native` — one with no
+ * `engineApiVersion` or a different generation — is REJECTED so the caller degrades to
+ * JS instead of using an incompatible binary. */
 export function hasSessionApi(mod: Partial<NativeEngine>): mod is NativeEngine {
   const versionFn = mod.engineApiVersion;
   // The 0.2.x addon has no `engineApiVersion` export, so this rejects it — the exact
@@ -63,7 +59,6 @@ export function hasSessionApi(mod: Partial<NativeEngine>): mod is NativeEngine {
   return (
     typeof ctor === 'function' &&
     typeof proto?.parse === 'function' &&
-    typeof proto?.parseMore === 'function' &&
     typeof proto?.shake === 'function'
   );
 }
@@ -117,7 +112,7 @@ export function shakeInputNative(
 ): NativeMonoResult {
   const session = new engine.ShakeSession();
   const { files } = JSON.parse(session.parse(JSON.stringify({ files: input.files }))) as {
-    files: NativeFacts[];
+    files: ParsedFile[];
   };
   const unparsed = files.filter((f) => f.parseError).map((f) => f.id);
   if (unparsed.length > 0) throw new Error(`rsvelte could not parse ${unparsed.join(', ')}`);
