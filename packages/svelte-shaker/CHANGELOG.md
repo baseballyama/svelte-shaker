@@ -1,5 +1,34 @@
 # svelte-shaker
 
+## 0.19.0
+
+### Minor Changes
+
+- eaadee0: **Breaking:** the Vite plugin now decides what to remove from the module graph your build really produces, instead of scanning source files. It runs your build once to record that graph, then again to apply the result, and fails the build if the two differ.
+
+  This fixes components losing markup or styles they needed when a use was not visible in a `.svelte` file on disk: a call site added by a preprocessor or another plugin, a component with another extension (`.svx`), a virtual module, `import.meta.glob`, a library that mounts its own component, a redirected import, `<svelte:self>`, an import in `<script module>`, or a member of a re-exported namespace (`<Dialog.Root>`). Specialized components also keep their `<style>`, which used to be dropped. Virtual components and app barrels no longer cost you the shake.
+
+  To upgrade:
+
+  - Put `shaker()` immediately before `svelte()` or `sveltekit()`. `@sveltejs/vite-plugin-svelte` 7 or later is required.
+  - Remove `entries`, `devOnly` and `exclude`; there is nothing left to configure. `DEFAULT_DEV_ONLY` is no longer exported from `svelte-shaker/vite` (it still is from `svelte-shaker/node`).
+  - Remove `dev`. Shaking in the dev server is no longer supported.
+  - Build server and client with one command (`vite build --app`). SvelteKit already does. If only one side of a hydrated app is built, it is left unshaken with a warning.
+  - Expect builds to take up to about twice as long, and plugins with side effects to run twice. `process.env.SVELTE_SHAKER_CAPTURE_FILE` is set during the first run when your Vite config is a file.
+
+### Patch Changes
+
+- eaadee0: Fix cases where the shake removed or rewrote code your app still needed:
+
+  - Passing `undefined` (directly, through another component, or in a spread) now counts as using the prop's default.
+  - A prop is left alone when its name is bound again in a class, a `catch`, a destructuring, a template expression or a `{const …}` / `{let …}` tag; when it is written through `bind:value={x!}` or `for (x of …)`; and when the component exports it. Class members and labels that share a prop's name are no longer replaced.
+  - An `{#if}` that always renders keeps its block when it holds `{@const}`, a snippet or a local transition, also when the transition sits in a child component, a snippet or slotted content.
+  - Removing the only `{#if}` inside a component no longer takes its `children` away.
+  - `<style>` rules are kept when an action or attachment may add the class. A component with a `<style>` whose code uses `classList`, `className`, `dataset`, `setAttribute`, `removeAttribute` or `toggleAttribute` is left as it is.
+  - A removed prop no longer ends up in `...rest`.
+  - Specialized copies keep the order of imports and stylesheets, and a component whose `<script module>` runs code is no longer copied.
+  - The native engine no longer drops content passed to a component that renders `<slot>`.
+
 ## 0.18.2
 
 ### Patch Changes
