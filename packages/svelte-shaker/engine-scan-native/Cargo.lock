@@ -317,6 +317,8 @@ dependencies = [
  "equivalent",
  "foldhash",
  "rayon",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -1410,6 +1412,7 @@ dependencies = [
  "hashbrown",
  "rayon",
  "ryu-js",
+ "serde",
  "serde_json",
 ]
 

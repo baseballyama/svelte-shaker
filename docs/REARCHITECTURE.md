@@ -157,12 +157,11 @@ JS モジュールの内容が変わっただけでは失敗しない。ビル�
 
 ## 5. Rust エンジン
 
-現エンジンは一見 Rust 化済みだが、実体は rsvelte の AST を `serde_json::Value` に変換して歩いている。また
-**グラフ構築（barrel 追跡、escape scan）は TS にしかない。**
+現エンジンは一見 Rust 化済みだが、実体は rsvelte の AST を `serde_json::Value` に変換して歩いている。
 
 | 部分 | 方針 |
 | --- | --- |
-| `link`（新規） | `CapturedGraph` から §4.3 の規則で辺と escape を作る。JS モジュールは oxc で直接パース |
+| `link` | `CapturedGraph` から §4.3 の規則で辺と escape を作る（`engine-rs/src/link.rs`）。各モジュールの facts は、これまでどおり Capture が渡す |
 | `eval` / `plan` / `dead_code` / `css` / `mono` / `reverse` / `unread` | アルゴリズムを維持。まず `Value` のまま動かし、後から型付き AST へ移す |
 | `transform`（span 編集） | そのまま再利用。rsvelte の printer は可逆でないため使わない |
 | 束縛・書き込み・store の解析 | rsvelte の `Resolution`（oxc の `Scoping` に基づく）への置換を検討。書き込み数、変更数、参照の span を持つ |
@@ -300,7 +299,9 @@ Kit 2 アプリの記録でも、アプリ内の未使用 prop だけを正し�
 4. **native の rsvelte 移行**：使われていない API を削除し、`ShakeSession` の `parse` と `own_size` を差し替える。
    golden fixture は byte 一致、特殊化の判定が変わる fixture は 1 件ずつ理由を確認する。**実装済み**。
    **単独では公開しない**。
-5. **`link` の Rust 化**：barrel 追跡と escape 判定を移し、`CapturedGraph` を受ける API にする。
+5. **`link` の Rust 化**：barrel 追跡と escape 判定、Verify のグラフ比較を移し、`CapturedGraph` を受ける API にする。
+   **実装済み**。TS 版と同じテストを通し、ランダムなグラフでも結果を比べている。公開済みの native にはこの API が
+   ないので、プラグインが使うのは API の世代を上げる 6 から。
 6. **TS エンジンの削除**：同じ crate の WASM 版を fallback と playground に使い、C のテストを移し、旧オプションと
    `@rsvelte/compiler` への依存を廃止する。**4〜6 をまとめて公開する**。
 7. **lint**：`svelte-shaker capture` と `svelte-shaker/lint` を追加し、`svelte-shaker/node` を廃止する。

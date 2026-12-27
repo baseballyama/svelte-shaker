@@ -87,7 +87,7 @@ jobs:
         working-directory: packages/svelte-shaker
         run: >
           node -e "const a=require('./engine-scan-native/index.cjs');
-          if(typeof a.ShakeSession!=='function'){
+          if(typeof a.ShakeSession!=='function'||typeof a.linkGraph!=='function'){
           console.error('native addon failed to load — the byte-identity tests would skip green');
           process.exit(1);}"
       - name: Native byte-identity tests
@@ -96,5 +96,7 @@ jobs:
           pnpm exec vitest run
           tests/native-engine.test.ts
           tests/native-full-shake.test.ts
+          tests/link.test.ts
+          tests/native-link-parity.test.ts
           tests/vite.test.ts
           tests/module-callsite-vite.test.ts

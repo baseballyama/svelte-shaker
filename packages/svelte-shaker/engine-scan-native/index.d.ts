@@ -8,6 +8,21 @@
 export declare function engineApiVersion(): number;
 
 /**
+ * Turn a captured module graph into what the shake needs to know about it. `inputJson` is
+ * `{ graph: CapturedGraph; preserved: string[] }`. Returns `{ files: { id: string; module:
+ * string }[]; edges: ResolvedEdge[]; escaped: string[] }` JSON, where `module` is the
+ * bundler's id of the component the engine knows as `id`.
+ */
+export declare function linkGraph(inputJson: string): string;
+
+/**
+ * What a second build does with components that the first did not, as messages; empty when
+ * a decision made on the first also holds for the second. `inputJson` is `{ before:
+ * CapturedEnvironment; after: CapturedEnvironment }`, two captures of one environment.
+ */
+export declare function graphRegressions(inputJson: string): string[];
+
+/**
  * The native full-shake session. `parse` parses + retains every file's AST; `shake` runs
  * the whole-program fold + monomorphization over the retained ASTs and returns only the
  * edits.
