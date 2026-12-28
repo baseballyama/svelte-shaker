@@ -19,13 +19,14 @@
 //!    files is the AUTHORITY; a residual failure is fed back as `forceBail`. Kept
 //!    in JS on purpose — svelte/compiler, not rsvelte, decides what is valid.
 
-use napi_derive::napi;
 use rayon::prelude::*;
 use rsvelte_svelte_compile::{compile, CompileOptions, Target};
 use serde_json::{json, Map, Value};
 use svelte_shaker_engine::{shake_program_with_mono_value, MonoOptions, ShakeFile};
 
-use crate::parse::{parse_to_value, parses, STACK_SIZE};
+use crate::deep_stack::DeepStack;
+use crate::parse::{parse_to_value, parses};
+use crate::{from_json, to_json};
 
 /// How many times the inner cascade re-runs after force-bailing unparseable output
 /// before falling back to a whole-program no-op. MUST equal the JS
@@ -87,49 +88,32 @@ fn take_array(input: &mut Value, key: &str) -> Vec<Value> {
     }
 }
 
-fn parse_json(input_json: String, context: &str) -> napi::Result<Value> {
-    serde_json::from_str(&input_json)
-        .map_err(|e| napi::Error::from_reason(format!("{context}: {e}")))
-}
-
-#[napi]
 pub struct ShakeSession {
     /// Retained files in input order (the engine iterates files in this order, and
     /// the mono variant ids key off the first caller — so order must match the JS
     /// program input for byte-identical output).
     files: Vec<StoredFile>,
-    /// Every walk over an AST runs here, on a stack that holds the deepest one retained.
-    pool: rayon::ThreadPool,
+    /// Every walk over an AST runs here.
+    stack: DeepStack,
 }
 
-#[napi]
 impl ShakeSession {
-    #[napi(constructor)]
-    pub fn new() -> napi::Result<Self> {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .stack_size(STACK_SIZE)
-            .build()
-            .map_err(|e| napi::Error::from_reason(format!("session: thread pool: {e}")))?;
-        Ok(ShakeSession { files: Vec::new(), pool })
+    pub fn new() -> Result<Self, String> {
+        Ok(ShakeSession { files: Vec::new(), stack: DeepStack::new(DeepStack::ALL_CORES)? })
     }
 
     /// Parse + retain every file, replacing any previously retained set. `input_json` is
     /// `{ files: [{ id, code }] }`; returns `{ files: [{ id, parseError }] }`.
-    // `catch_unwind`: a panic in rsvelte parse (or serialization) becomes a JS
-    // exception instead of aborting the Node process — the JS driver then degrades to
-    // the JS engine rather than crashing the build.
-    #[napi(catch_unwind)]
-    pub fn parse(&mut self, input_json: String) -> napi::Result<String> {
-        let mut input = parse_json(input_json, "session.parse: input")?;
+    pub fn parse(&mut self, input_json: &str) -> Result<String, String> {
+        let mut input = from_json::<Value>(input_json, "session.parse: input")?;
         let files = take_array(&mut input, "files");
-        self.files = self.pool.install(|| parse_batch(files));
+        self.files = self.stack.run(|| parse_batch(files));
         let parsed: Vec<Value> = self
             .files
             .iter()
             .map(|f| json!({ "id": f.id, "parseError": f.ast.is_null() }))
             .collect();
-        serde_json::to_string(&json!({ "files": parsed }))
-            .map_err(|e| napi::Error::from_reason(format!("session.parse: serialize: {e}")))
+        to_json(&json!({ "files": parsed }))
     }
 
     /// Whole-program shake + monomorphization over the retained ASTs. `config_json`
@@ -138,18 +122,14 @@ impl ShakeSession {
     /// client codegen) — unlike the JS engine, the native path makes NO callback
     /// into a JS compiler. Returns `{ files: { id: code }, variants: { specifier:
     /// code } }`.
-    // `catch_unwind`: `own_size` already catches compile panics, but the shake core
-    // touches much more; any panic here becomes a JS exception the driver degrades on,
-    // never a Node abort.
-    #[napi(catch_unwind)]
-    pub fn shake(&self, config_json: String) -> napi::Result<String> {
-        let config = parse_json(config_json, "session.shake: config")?;
-        self.pool.install(|| self.shake_retained(config))
+    pub fn shake(&self, config_json: &str) -> Result<String, String> {
+        let config = from_json::<Value>(config_json, "session.shake: config")?;
+        self.stack.run(|| self.shake_retained(config))
     }
 }
 
 impl ShakeSession {
-    fn shake_retained(&self, mut config: Value) -> napi::Result<String> {
+    fn shake_retained(&self, mut config: Value) -> Result<String, String> {
         let opts = MonoOptions::from_value(config.get("mono").unwrap_or(&Value::Null));
 
         // Borrow the retained ASTs into the core's `files` slice — no full-program AST
@@ -215,8 +195,7 @@ impl ShakeSession {
             files.insert(f.id.clone(), Value::String(f.code.clone()));
         }
         let variants = last.get("variants").cloned().unwrap_or_else(|| json!({}));
-        serde_json::to_string(&json!({ "files": Value::Object(files), "variants": variants }))
-            .map_err(|e| napi::Error::from_reason(format!("session.shake: serialize: {e}")))
+        to_json(&json!({ "files": Value::Object(files), "variants": variants }))
     }
 
     /// The retained ids whose emitted output changed AND no longer re-parses.
@@ -235,9 +214,8 @@ impl ShakeSession {
         failed
     }
 
-    fn finish(&self, result: Value) -> napi::Result<String> {
-        serde_json::to_string(&result)
-            .map_err(|e| napi::Error::from_reason(format!("session.shake: serialize: {e}")))
+    fn finish(&self, result: Value) -> Result<String, String> {
+        to_json(&result)
     }
 }
 
@@ -245,6 +223,6 @@ impl Drop for ShakeSession {
     /// Dropping an AST recurses over it too.
     fn drop(&mut self) {
         let files = std::mem::take(&mut self.files);
-        self.pool.install(|| drop(files));
+        self.stack.run(|| drop(files));
     }
 }

@@ -16,9 +16,13 @@ const readJson = (rel: string): Record<string, unknown> =>
   JSON.parse(readFileSync(new URL(rel, import.meta.url), 'utf-8')) as Record<string, unknown>;
 
 const rustApiVersion = (): number => {
-  const src = readFileSync(new URL('../engine-scan-native/src/lib.rs', import.meta.url), 'utf-8');
+  const src = readFileSync(
+    new URL('../engine-scan-native/src/napi_api.rs', import.meta.url),
+    'utf-8',
+  );
   const m = /pub fn engine_api_version\(\) -> u32 \{\s*(\d+)\s*\}/.exec(src);
-  if (!m?.[1]) throw new Error('engine_api_version() not found in engine-scan-native/src/lib.rs');
+  if (!m?.[1])
+    throw new Error('engine_api_version() not found in engine-scan-native/src/napi_api.rs');
   return Number(m[1]);
 };
 

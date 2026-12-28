@@ -1,6 +1,7 @@
 import type { CapturedEnvironment, CapturedGraph, CapturedSvelte } from '../src/graph';
 import type { ResolvedEdge } from '../src/ir';
 import { graphRegressions, linkGraph } from '../src/link';
+import type { EngineBinding } from '../src/wasm-engine';
 import { loadNativeAddon } from './native-addon';
 
 /** What linking decides, in a form both implementations can be compared in. */
@@ -14,11 +15,6 @@ export interface Linked {
 export interface Linker {
   link: (graph: CapturedGraph, preserved?: string[]) => Linked;
   regressions: (before: CapturedEnvironment, after: CapturedEnvironment) => string[];
-}
-
-interface NativeLinkApi {
-  linkGraph: (inputJson: string) => string;
-  graphRegressions: (inputJson: string) => string[];
 }
 
 const keyOf = (edge: ResolvedEdge): string => JSON.stringify([edge.from, edge.local]);
@@ -46,11 +42,12 @@ export const jsLinker: Linker = {
   regressions: (before, after) => graphRegressions(before, after).sort(),
 };
 
-const addon = loadNativeAddon<Partial<NativeLinkApi>>();
+const addon = loadNativeAddon<EngineBinding>();
 
 /** `null` when no native addon was built on this machine. */
 export const nativeLinker: Linker | null = addon && {
   link: (graph, preserved = []) =>
-    normalize(JSON.parse(addon.linkGraph!(JSON.stringify({ graph, preserved }))) as Linked),
-  regressions: (before, after) => addon.graphRegressions!(JSON.stringify({ before, after })).sort(),
+    normalize(JSON.parse(addon.linkGraph(JSON.stringify({ graph, preserved }))) as Linked),
+  regressions: (before, after) =>
+    (JSON.parse(addon.graphRegressions(JSON.stringify({ before, after }))) as string[]).sort(),
 };

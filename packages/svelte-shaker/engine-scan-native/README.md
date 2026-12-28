@@ -29,6 +29,15 @@ finds the `target/{release,debug}` cdylib automatically for local dev / tests:
 cargo build --release        # from this directory
 ```
 
+The same crate builds as WebAssembly, for platforms without a prebuilt addon and for the
+browser. `src/wasm-engine.ts` of `svelte-shaker` drives it; the plugin does not use it yet.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --release --target wasm32-unknown-unknown
+SHAKER_TEST_ENGINE=wasm pnpm test   # from packages/svelte-shaker
+```
+
 Distribution prebuilds rename that cdylib to a platform-tagged `.node` (see the CI
 workflow and Publishing below).
 
