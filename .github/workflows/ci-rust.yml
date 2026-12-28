@@ -14,6 +14,7 @@ on:
       - 'packages/svelte-shaker/src/**'
       - 'packages/svelte-shaker/tests/**'
       - '.github/workflows/ci-rust.yml'
+      - '.github/actions/build-wasm-engine/**'
   pull_request:
     paths:
       - 'packages/svelte-shaker/engine-rs/**'
@@ -21,6 +22,7 @@ on:
       - 'packages/svelte-shaker/src/**'
       - 'packages/svelte-shaker/tests/**'
       - '.github/workflows/ci-rust.yml'
+      - '.github/actions/build-wasm-engine/**'
   workflow_dispatch:
 
 concurrency:
@@ -68,6 +70,8 @@ jobs:
           node-version: 24.22.2
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # For the tests of the WebAssembly boundary, which run whatever engine the others use.
+      - uses: ./.github/actions/build-wasm-engine
       # The published addon may be installed as well; what must be tested is the one built here.
       - name: Guard — the addon built above must load
         working-directory: packages/svelte-shaker

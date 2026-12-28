@@ -10,7 +10,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: packages/svelte-shaker/engine-scan-native/target/wasm32-unknown-unknown/release/svelte_shaker_engine_scan_native.wasm
-        key: wasm-engine-${{ hashFiles('packages/svelte-shaker/engine-rs/**', 'packages/svelte-shaker/engine-scan-native/src/**', 'packages/svelte-shaker/engine-scan-native/build.rs', 'packages/svelte-shaker/engine-scan-native/Cargo.*') }}
+        key: wasm-engine-${{ hashFiles('packages/svelte-shaker/engine-rs/src/**', 'packages/svelte-shaker/engine-rs/Cargo.*', 'packages/svelte-shaker/engine-scan-native/src/**', 'packages/svelte-shaker/engine-scan-native/build.rs', 'packages/svelte-shaker/engine-scan-native/Cargo.*') }}
 
     - if: steps.cache.outputs.cache-hit != 'true'
       uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
