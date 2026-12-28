@@ -1,7 +1,6 @@
 import * as path from 'node:path';
 import { compile } from 'svelte/compiler';
 import type { Environment, InlineConfig, Plugin, ResolvedConfig, ViteBuilder } from 'vite';
-import { analyzeInput } from './analyze.js';
 import {
   captureModules,
   liveModuleIds,
@@ -9,26 +8,26 @@ import {
   strayVariantImports,
   withLiveness,
 } from './capture.js';
-import { partitionPreserve } from './escape-scan.js';
+import { graphRegressions, shakeGraph, type Decision, type Variant } from './engine.js';
+import { saveGraph } from './graph-file.js';
 import type { CapturedEnvironment, CapturedModule, ModuleId } from './graph.js';
-import type { AnalyzeInput, ComponentId } from './ir.js';
-import { graphRegressions, linkGraph } from './link.js';
-import { DEFAULT_MONO_OPTIONS, type MonomorphizeOptions } from './mono.js';
-import { shakeInputNative, tryLoadNativeEngine } from './native-engine.js';
-import type { Parse, ParseCache } from './parse.js';
+import { loadEngine } from './node-engine.js';
+import { monoOptions, type MonomorphizeOptions } from './options.js';
+import { partitionPreserve } from './preserve.js';
 import {
   CAPTURE_FILE_ENV,
   finishCapture,
-  keepFiles,
+  incompleteness,
+  isKit,
+  KIT_COMPILE_PLUGIN,
   onBuildEnd,
+  PLUGIN_NAME,
   rehearseInChild,
   rehearseInProcess,
   RehearsalComplete,
   serializeInlineConfig,
   type RehearsalTarget,
 } from './rehearsal.js';
-import { tryLoadRsvelteOwnSize, tryLoadRsvelteParser } from './rsvelte-parse.js';
-import { shakeAnalyzed } from './shake.js';
 
 /**
  * Options for the {@link shaker} plugin.  The set below is exhaustive: any other
@@ -56,40 +55,7 @@ export interface ShakerOptions {
    * The always-on passes (unused-prop fold / constant fold / value-set narrowing)
    * have no switch: they are bail-safe and never grow the output.
    */
-  monomorphize?: boolean | Partial<Omit<MonomorphizeOptions, 'enabled'>>;
-  /**
-   * Which engine runs the whole shake (analysis + transform, including
-   * monomorphization).  Default `'auto'`.  There are two:
-   *  - the NATIVE (Rust, napi) engine parses with rsvelte IN PROCESS and keeps the
-   *    ASTs Rust-side, so no whole-program AST crosses a boundary. It is by far the
-   *    fastest, but ships as a per-platform prebuilt binary that may not exist for
-   *    every install;
-   *  - the JS engine needs no prebuilt binary and always works.
-   *
-   *  - `'auto'` — the native engine if a binary loads, else the JS engine.
-   *  - `'rust'` — force the native engine; throws if it cannot be loaded.
-   *  - `'js'` — force the JS engine.
-   * Both are differentially tested to produce byte-identical output, so the choice
-   * only affects speed, never what is shaken.
-   */
-  engine?: 'auto' | 'js' | 'rust';
-  /**
-   * How the JS engine parses `.svelte`.  Does NOT apply to the native engine, which
-   * always parses with rsvelte IN PROCESS (there is no JS-side parse to pick).
-   * Defaults to `'svelte'` (svelte/compiler), because on the JS engine rsvelte's
-   * parse is pure overhead (~2x slower) with no downstream benefit.  The JS-side
-   * rsvelte parser loads from `@rsvelte/compiler` (a bundled dependency — nothing
-   * extra to install, no platform-specific binary).
-   *
-   * The engine reads only UTF-16 `start`/`end`, never `loc`, so the choice can never
-   * affect what renders — it is soundness-neutral, differentially tested to produce
-   * byte-identical output either way.  `parser: 'svelte'` also forces the native
-   * engine OFF (it cannot honor svelte/compiler), so the shake uses the JS engine.
-   * With an explicit `parser: 'rsvelte'` that `@rsvelte/compiler` can't satisfy, the
-   * plugin THROWS rather than silently swapping to svelte/compiler, so the same source
-   * can't shake differently on another machine: set `parser: 'svelte'` to opt out.
-   */
-  parser?: 'svelte' | 'rsvelte';
+  monomorphize?: boolean | Partial<MonomorphizeOptions>;
   /**
    * Report how much the shake saved.  Default `false`: a single one-line summary
    * of the whole-program byte reduction is always printed after the build crawl.
@@ -102,7 +68,7 @@ export interface ShakerOptions {
 
 /** A component that the shake actually shrank, with its before/after byte size. */
 interface SizeRow {
-  id: ComponentId;
+  id: ModuleId;
   before: number;
   after: number;
 }
@@ -120,7 +86,7 @@ function formatKB(bytes: number): string {
  * suggest.  Reporting-only; `null` if the (always valid) source fails to compile,
  * so the caller can skip it without aborting the build.
  */
-function compiledSize(code: string, id: ComponentId): number | null {
+function compiledSize(code: string, id: ModuleId): number | null {
   try {
     const { js, css } = compile(code, { generate: 'client', dev: false, filename: id });
     return js.code.length + (css?.code.length ?? 0);
@@ -137,8 +103,8 @@ function compiledSize(code: string, id: ComponentId): number | null {
  * final post-compile/minify bundle size.
  */
 function reportSizes(
-  shaken: Record<ComponentId, string>,
-  read: (id: ComponentId) => string,
+  sources: ReadonlyMap<ModuleId, string>,
+  changed: ReadonlyMap<ModuleId, string>,
   root: string,
   verbose: boolean,
   log: (msg: string) => void,
@@ -146,19 +112,19 @@ function reportSizes(
   let totalBefore = 0;
   let totalAfter = 0;
   const rows: SizeRow[] = [];
-  for (const [id, after] of Object.entries(shaken)) {
-    const beforeBytes = Buffer.byteLength(read(id));
-    const afterBytes = Buffer.byteLength(after);
-    totalBefore += beforeBytes;
-    totalAfter += afterBytes;
-    if (afterBytes < beforeBytes) rows.push({ id, before: beforeBytes, after: afterBytes });
+  for (const [id, code] of sources) {
+    const before = Buffer.byteLength(code);
+    const after = Buffer.byteLength(changed.get(id) ?? code);
+    totalBefore += before;
+    totalAfter += after;
+    if (after < before) rows.push({ id, before, after });
   }
   if (totalBefore === 0) return;
 
   const saved = totalBefore - totalAfter;
   const pct = ((saved / totalBefore) * 100).toFixed(1);
   log(
-    `shaken ${rows.length}/${Object.keys(shaken).length} files: ` +
+    `shaken ${rows.length}/${sources.size} files: ` +
       `${formatKB(totalBefore)} → ${formatKB(totalAfter)} ` +
       `(saved ${formatKB(saved)}, ${pct}%)`,
   );
@@ -178,8 +144,8 @@ function reportSizes(
   let compiledBefore = 0;
   let compiledAfter = 0;
   for (const row of rows) {
-    const before = compiledSize(read(row.id), row.id);
-    const after = compiledSize(shaken[row.id]!, row.id);
+    const before = compiledSize(sources.get(row.id)!, row.id);
+    const after = compiledSize(changed.get(row.id)!, row.id);
     if (before === null || after === null) continue; // skip the un-compilable
     compiledBefore += before;
     compiledAfter += after;
@@ -195,19 +161,7 @@ function reportSizes(
   }
 }
 
-/**
- * Resolve the {@link MonomorphizeOptions} from the public option surface.
- * Monomorphization is ON by default (it is bail-safe and never bloats); it is
- * disabled only by an explicit `monomorphize: false`.  An object `monomorphize`
- * overrides the tuning knobs (`maxVariants` / `minSavings`).
- */
-function resolveMono(options: ShakerOptions): MonomorphizeOptions {
-  if (options.monomorphize === false) return DEFAULT_MONO_OPTIONS;
-  const overrides = typeof options.monomorphize === 'object' ? options.monomorphize : {};
-  return { ...DEFAULT_MONO_OPTIONS, enabled: true, ...overrides };
-}
-
-const PLUGIN_NAME = 'vite-plugin-svelte-shaker';
+const NOTHING_SHAKEN = 'Every component is compiled as written.';
 
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -222,6 +176,8 @@ const REMOVED_OPTIONS: Record<string, string> = {
   devOnly: 'a file the build does not import, such as a test, is no longer considered',
   exclude: 'the shaker no longer scans directories, so there is no output to skip',
   external: 'use "preserve" to keep a component\'s props as written',
+  engine: 'there is one engine now, and it picks the fastest build for your platform',
+  parser: 'there is one engine now, and it brings its own parser',
   dev: 'the shaker only runs in `vite build`; use `vite preview` to check the shaken app',
 };
 
@@ -234,8 +190,6 @@ const REMOVED_OPTIONS: Record<string, string> = {
 const KNOWN_OPTIONS = {
   preserve: true,
   monomorphize: true,
-  engine: true,
-  parser: true,
   verbose: true,
 } satisfies Record<keyof ShakerOptions, true>;
 
@@ -269,9 +223,7 @@ interface SvelteApi {
 const SVELTE_PLUGIN = 'vite-plugin-svelte';
 const SVELTE_CONFIG_PLUGIN = `${SVELTE_PLUGIN}:config`;
 const SVELTE_COMPILE_PLUGIN = `${SVELTE_PLUGIN}:compile`;
-const KIT_COMPILE_PLUGIN = 'vite-plugin-sveltekit-compile';
 const KIT_ADAPTER_PLUGIN = 'vite-plugin-sveltekit-adapter';
-const KIT_SETUP_PLUGIN = 'vite-plugin-sveltekit-setup';
 
 /**
  * Our `transform` must be the last thing that touches a component before the compiler:
@@ -331,20 +283,6 @@ function finishBeforeAdapter(config: ResolvedConfig, finish: () => never): void 
   }
 }
 
-/**
- * Where SvelteKit puts the modules it generates.  It writes them while it loads the
- * config, with the app version inside, and that defaults to the current time: a
- * rehearsal leaves its own version behind, and pages would then name another version
- * than their scripts and never hydrate.
- */
-function kitGeneratedDir(config: ResolvedConfig): string {
-  const { options } = config.plugins.find((p) => p.name === KIT_SETUP_PLUGIN)!.api as {
-    // SvelteKit 2 nests its own options under `kit`; SvelteKit 3 does not.
-    options: { kit?: { outDir: string }; outDir: string };
-  };
-  return path.join((options.kit ?? options).outDir, 'generated');
-}
-
 /** The part of the `transform` hook's context we use. */
 interface TransformContext {
   environment: Environment;
@@ -352,7 +290,7 @@ interface TransformContext {
 }
 
 /**
- * Real shaken→original mappings are a later engine milestone (docs/RUST-MIGRATION.md).
+ * The engine does not map shaken source back to the original (docs/ARCHITECTURE.md §6.3).
  * `{ mappings: '' }` is Rollup's explicit "no map declared"; leaving `map` out would
  * raise SOURCEMAP_BROKEN.
  */
@@ -401,18 +339,11 @@ const sessions: Sessions = ((globalThis as { [key: symbol]: Sessions | undefined
   Symbol.for('svelte-shaker.sessions')
 ] ??= { byConfig: new WeakMap(), byProject: new Map() });
 
-/** `<component id>?shaker_variant=<n>`, how the engine names a specialized component. */
-const VARIANT_QUERY = 'shaker_variant';
-const VARIANT_SPECIFIER = new RegExp(`^(.*)\\?${VARIANT_QUERY}=(\\d+)$`, 's');
+/** What tells the module of a specialized component from the one it was made from. */
+const VARIANT_MARK = 'shaker_variant';
 
 /** The stylesheet module a compiled component imports, as vite-plugin-svelte names it. */
 const STYLE_ID = /[?&]svelte&type=style&lang\.css$/;
-
-/** The specifier the engine writes into a call site, given its `<id>::v<n>` variant id. */
-function variantSpecifier(variantId: string): string {
-  const at = variantId.lastIndexOf('::v');
-  return `${variantId.slice(0, at)}?${VARIANT_QUERY}=${variantId.slice(at + 3)}`;
-}
 
 /**
  * The module a specialized component becomes: `Button.shaker_variant_1.svelte`, a sibling
@@ -421,9 +352,9 @@ function variantSpecifier(variantId: string): string {
  * class, the rules two variants have in common would be emitted twice, and the second copy
  * would override the first one's modifiers.
  */
-function variantModuleId(original: ModuleId, n: string): ModuleId {
-  const [, file, extension, query] = /^([^?]*?)(\.[^./\\?]*)?(\?.*)?$/s.exec(original)!;
-  return `${file}.${VARIANT_QUERY}_${n}${extension ?? ''}${query ?? ''}`;
+function variantModuleId({ module, n }: Variant): ModuleId {
+  const [, file, extension, query] = /^([^?]*?)(\.[^./\\?]*)?(\?.*)?$/s.exec(module)!;
+  return `${file}.${VARIANT_MARK}_${n}${extension ?? ''}${query ?? ''}`;
 }
 
 /**
@@ -436,7 +367,7 @@ function variantModuleId(original: ModuleId, n: string): ModuleId {
  */
 export function shaker(options: ShakerOptions = {}): Plugin {
   assertValidOptions(options);
-  const mono = resolveMono(options);
+  const mono = monoOptions(options.monomorphize ?? true);
   const captureFile = process.env[CAPTURE_FILE_ENV];
   let config: ResolvedConfig;
   let svelteApi: SvelteApi;
@@ -448,12 +379,13 @@ export function shaker(options: ShakerOptions = {}): Plugin {
 
   const log = (msg: string): void => config.logger.info(`[svelte-shaker] ${msg}`);
   const warn = (msg: string): void => config.logger.warn(`[svelte-shaker] ${msg}`);
-  const isKit = (): boolean => config.plugins.some((p) => p.name === KIT_COMPILE_PLUGIN);
   const projectKey = (): string => JSON.stringify([config.root, options]);
   const findSession = (): Session | undefined =>
-    isKit() ? sessions.byProject.get(projectKey()) : sessions.byConfig.get(config.inlineConfig);
+    isKit(config)
+      ? sessions.byProject.get(projectKey())
+      : sessions.byConfig.get(config.inlineConfig);
   const dropSession = (): void => {
-    if (isKit()) sessions.byProject.delete(projectKey());
+    if (isKit(config)) sessions.byProject.delete(projectKey());
     else sessions.byConfig.delete(config.inlineConfig);
   };
   const openSession = (environment: string | null): Session => {
@@ -464,74 +396,9 @@ export function shaker(options: ShakerOptions = {}): Plugin {
       plan: null,
       started: new Set(),
     };
-    if (isKit()) sessions.byProject.set(projectKey(), opened);
+    if (isKit(config)) sessions.byProject.set(projectKey(), opened);
     else sessions.byConfig.set(config.inlineConfig, opened);
     return opened;
-  };
-
-  // The JS engine's parser, resolved lazily so `@rsvelte/compiler` is only loaded when a
-  // parse needs it; `undefined` means svelte/compiler.  An explicit request that cannot be
-  // met throws: a silent swap would shake the same source differently per machine.
-  const getParse = (): Parse | undefined => {
-    if (options.parser !== 'rsvelte') return undefined;
-    const parse = tryLoadRsvelteParser();
-    if (!parse)
-      throw new Error(
-        `[${PLUGIN_NAME}] the "rsvelte" parser could not load its ` +
-          'bundled dependency `@rsvelte/compiler` (a broken install, or an environment that ' +
-          'can\'t instantiate it). Reinstall dependencies, or set `parser: "svelte"` ' +
-          'to use svelte/compiler (the fallback parser).',
-      );
-    return parse;
-  };
-
-  /** Run the engine over a linked program: native when available, else JS. */
-  const runEngine = (
-    input: AnalyzeInput,
-  ): { files: Record<ComponentId, string>; variants: Map<string, string> } => {
-    const choice = options.engine ?? 'auto';
-    // `parser: 'svelte'` asks for svelte/compiler, which the native engine (always
-    // in-process rsvelte) cannot honor.
-    const nativeAllowed = options.parser !== 'svelte';
-    const native = choice !== 'js' && nativeAllowed ? tryLoadNativeEngine() : null;
-    if (!native && choice === 'rust') {
-      throw new Error(
-        `[${PLUGIN_NAME}] engine: "rust" was requested but the native Rust ` +
-          'engine could not be loaded' +
-          (nativeAllowed
-            ? ' (no prebuilt binary for this platform, or a compatibility mismatch)'
-            : ' because `parser: "svelte"` forces it off — the native engine always ' +
-              'parses in-process with rsvelte') +
-          '. Remove the option (or use engine: "js") to use the JS engine, whose output ' +
-          'is byte-identical.',
-      );
-    }
-    if (native) {
-      try {
-        return shakeInputNative(native, input, mono);
-      } catch (error) {
-        warn(
-          `the native engine failed at runtime (${messageOf(error)}); ` +
-            `falling back to the JS engine for this build`,
-        );
-      }
-    }
-    const parse = getParse();
-    const cache: ParseCache = new Map();
-    if (parse)
-      for (const { id, code } of input.files) cache.set(id, { code, ast: parse(code, id) });
-    const { models, plans } = analyzeInput(input, cache);
-    const result = shakeAnalyzed(
-      models,
-      plans,
-      input.entries,
-      mono,
-      variantSpecifier,
-      tryLoadRsvelteOwnSize() ?? (() => null),
-    );
-    const variants = new Map<string, string>();
-    for (const v of result.mono.variants.values()) variants.set(variantSpecifier(v.id), v.code);
-    return { files: result.files, variants };
   };
 
   /** Components the user pinned, by the file part of their module id. */
@@ -541,7 +408,7 @@ export function shaker(options: ShakerOptions = {}): Plugin {
       for (const module of modules) if (module.kind === 'svelte') ids.add(module.id);
     }
     const files = [...ids].map((id) => id.split('?')[0]!);
-    const { matched, unmatched } = partitionPreserve(options.preserve, config.root, files);
+    const { matched, unmatched } = partitionPreserve(options.preserve ?? [], config.root, files);
     if (unmatched.length > 0) {
       warn(
         `\`preserve\` matched no component for ${unmatched.length} ` +
@@ -554,50 +421,40 @@ export function shaker(options: ShakerOptions = {}): Plugin {
   };
 
   const makePlan = (environments: CapturedEnvironment[]): ShakePlan | null => {
-    const { input, moduleIds } = linkGraph({ environments }, preservedIds(environments));
-    if (input.files.length === 0) return null;
-    const shaken = runEngine(input);
+    let decision: Decision;
+    try {
+      decision = shakeGraph(loadEngine(), { environments }, preservedIds(environments), mono);
+    } catch (error) {
+      warn(`skipped the shake: the engine failed (${messageOf(error)}). ${NOTHING_SHAKEN}`);
+      return null;
+    }
+    const { program, changed, variants } = decision;
+    if (program.unparsed.length > 0) {
+      warn(
+        `the engine cannot read these components, so they and everything they import stay as ` +
+          `written:\n${program.unparsed.map((id) => `  - ${id}`).join('\n')}`,
+      );
+    }
+    const analyzed = new Set(program.components);
+    const sources = new Map<ModuleId, string>();
+    for (const module of environments.flatMap((e) => e.modules)) {
+      if (module.kind === 'svelte' && analyzed.has(module.id)) sources.set(module.id, module.code);
+    }
+    reportSizes(sources, changed, config.root, options.verbose === true, log);
+    if (changed.size === 0) return null;
     const plan: ShakePlan = {
-      changed: new Map(),
+      changed,
       variants: new Map(),
       originals: new Map(),
       variantIds: new Map(),
     };
-    const sources = new Map<ModuleId, string>();
-    const outputs: Record<ModuleId, string> = {};
-    for (const { id: engineId, code } of input.files) {
-      const id = moduleIds.get(engineId)!;
-      const output = shaken.files[engineId]!;
-      sources.set(id, code);
-      outputs[id] = output;
-      if (output !== code) plan.changed.set(id, output);
+    for (const variant of variants) {
+      const id = variantModuleId(variant);
+      plan.variantIds.set(variant.specifier, id);
+      plan.variants.set(id, variant.code);
+      plan.originals.set(id, variant.module);
     }
-    for (const [specifier, code] of shaken.variants) {
-      const [, component, n] = VARIANT_SPECIFIER.exec(specifier)!;
-      const original = moduleIds.get(component!)!;
-      const id = variantModuleId(original, n!);
-      plan.variantIds.set(specifier, id);
-      plan.variants.set(id, code);
-      plan.originals.set(id, original);
-    }
-    reportSizes(outputs, (id) => sources.get(id)!, config.root, options.verbose === true, log);
-    return plan.changed.size === 0 ? null : plan;
-  };
-
-  /** Why the captured graph cannot be shaken, or `null` when it can.  Server HTML is
-   * hydrated by a client that must have made the same folds, so both sides have to be in
-   * the one graph the decision is made on. */
-  const incompleteness = (environments: CapturedEnvironment[]): string | null => {
-    // SvelteKit always builds both; a missing client means no page ships JavaScript.
-    if (isKit()) return null;
-    const has = (consumer: string): boolean => environments.some((e) => e.consumer === consumer);
-    const alone = has('client') ? 'client' : 'server';
-    if (alone === 'client' && (has('server') || !environments.some((e) => e.hydrates))) return null;
-    return (
-      `this command builds only the ${alone} side of an app whose server HTML may be ` +
-      `hydrated, and shaking one side alone would break hydration. Build both together ` +
-      `with \`vite build --app\``
-    );
+    return plan;
   };
 
   /** Rehearse the build and decide.  A build that cannot be rehearsed is left unshaken:
@@ -606,12 +463,14 @@ export function shaker(options: ShakerOptions = {}): Plugin {
     const own = openSession(target.app ? null : target.environment);
     // An in-process rehearsal resolves the config again through this same instance.
     const outer = config;
+    const startedAt = Date.now();
     try {
       const refusal = await capture(own, target, builder);
       if (refusal !== null) {
-        warn(`skipped the shake: ${refusal}. Every component is compiled as written.`);
+        warn(`skipped the shake: ${refusal}. ${NOTHING_SHAKEN}`);
         return;
       }
+      saveGraph(outer.cacheDir, own.environments, startedAt);
     } finally {
       config = outer;
       own.mode = 'apply';
@@ -637,13 +496,8 @@ export function shaker(options: ShakerOptions = {}): Plugin {
     try {
       const inlineConfig = serializeInlineConfig(config.inlineConfig);
       if (inlineConfig !== null) {
-        const restore = isKit() ? keepFiles(kitGeneratedDir(config)) : undefined;
-        try {
-          own.environments = (await rehearseInChild(config, inlineConfig, target)).environments;
-        } finally {
-          restore?.();
-        }
-      } else if (isKit() || (target.app && hasForeignBuildApp(config))) {
+        own.environments = (await rehearseInChild(config, inlineConfig, target)).environments;
+      } else if (isKit(config) || (target.app && hasForeignBuildApp(config))) {
         return 'a framework that drives the build needs its Vite config in a config file';
       } else {
         const names = target.app ? Object.keys(builder!.environments) : [target.environment];
@@ -652,7 +506,7 @@ export function shaker(options: ShakerOptions = {}): Plugin {
     } catch (error) {
       return `the rehearsal build failed (${messageOf(error)})`;
     }
-    return incompleteness(own.environments);
+    return incompleteness(own.environments, isKit(config));
   };
 
   /** The session `environment`'s build belongs to, if it was opened before it. */
@@ -660,7 +514,7 @@ export function shaker(options: ShakerOptions = {}): Plugin {
     const open = findSession();
     if (!open || open.started.has(environment.name)) return undefined;
     // SvelteKit 2 builds the client from inside the server's build.
-    if (open.environment !== null && open.environment !== environment.name && !isKit())
+    if (open.environment !== null && open.environment !== environment.name && !isKit(config))
       return undefined;
     if (open.mode === 'apply') open.started.add(environment.name);
     return open;
@@ -668,7 +522,7 @@ export function shaker(options: ShakerOptions = {}): Plugin {
 
   const isCaptureOver = (environment: Environment, seen: CapturedEnvironment[]): boolean => {
     // What SvelteKit does after the client (prerender, adapt) must happen only once.
-    if (isKit()) return environment.config.consumer === 'client';
+    if (isKit(config)) return environment.config.consumer === 'client';
     if (config.builder === undefined) return true;
     const names = new Set(seen.map((e) => e.name));
     return Object.keys(config.environments).every((name) => names.has(name));
@@ -812,7 +666,7 @@ export function shaker(options: ShakerOptions = {}): Plugin {
         if (isCaptureOver(environment, session.environments)) finishCapture(session.environments);
         return;
       }
-      const regressions = graphRegressions(rehearsed(environment)!, seen);
+      const regressions = graphRegressions(loadEngine(), rehearsed(environment)!, seen);
       if (regressions.length > 0) this.error(mismatch(regressions));
     },
   } satisfies Plugin;

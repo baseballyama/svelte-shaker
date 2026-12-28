@@ -4,7 +4,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { Rollup } from 'vite';
-import { extractJsFacts, extractSvelteFacts } from './facts.js';
+import { extractJsFacts, extractSvelteFacts, jsSources, svelteSources } from './facts.js';
 import type { CapturedModule, ImportBinding, JsFacts, ModuleId, SvelteFacts } from './graph.js';
 import { parseSvelte, type AnyNode } from './parse.js';
 
@@ -155,20 +155,6 @@ export async function captureModules(
         return { ...base, kind: 'js', hash: contentHash(code), facts, resolved };
       }),
   );
-}
-
-function svelteSources(facts: SvelteFacts | null): string[] {
-  return facts ? [...facts.imports.map((i) => i.source), ...facts.untrackedSources] : [];
-}
-
-function jsSources(facts: JsFacts | null): string[] {
-  if (!facts) return [];
-  return [
-    ...facts.imports.map((i) => i.source),
-    ...facts.reExports.map((r) => r.source),
-    ...facts.starExports,
-    ...facts.dynamicImports,
-  ];
 }
 
 /**

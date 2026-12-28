@@ -1,5 +1,5 @@
-//! If/else-if chain dead-span analysis (dead.ts `decideChain` / `computeDeadSpans`):
-//! the single source of truth shared by the analysis and the transform.
+//! If/else-if chain dead-span analysis: the single source of truth shared by the
+//! analysis and the transform.
 
 use hashbrown::HashSet;
 
@@ -8,8 +8,9 @@ use serde_json::Value;
 use crate::ast::*;
 use crate::eval::{evaluate, evaluate_with_sets, Env, SetEnv};
 
-/// Cap on a narrowed set's size for the `{:else}` exhaustiveness check — mirrors
-/// dead.ts `MAX_EXHAUSTIVE_SET` (same intent as css.rs `MAX_CLASS_COMBOS`).
+/// Cap on a narrowed set's size for the `{:else}` exhaustiveness check: the check costs
+/// `|set| × arms`, and literal call sites never make a set this large, so beyond it the
+/// else is kept (same intent as css.rs `MAX_CLASS_COMBOS`).
 const MAX_EXHAUSTIVE_SET: usize = 64;
 
 pub(crate) struct ChainArm<'a> {
@@ -167,7 +168,7 @@ pub(crate) fn decide_chain<'a>(top: &'a Value, env: &Env, set_env: &SetEnv) -> C
 }
 
 /// The removed span for a dead `{:else}` arm proven unreachable by exhaustiveness,
-/// or `None` when the else must stay.  Mirrors dead.ts `exhaustiveElseSpan`.
+/// or `None` when the else must stay.
 ///
 /// When a chain ends in `{:else}` and every test is driven by exactly ONE narrowed
 /// prop `v` (value set known), the else is dead iff for every value the set can
@@ -254,8 +255,7 @@ pub(crate) fn compute_dead_spans(fragment: &Value, env: &Env, set_env: &SetEnv) 
     dead
 }
 
-/// Where folding a component's `{#if}` chains leaves its source. Mirrors `FoldSpans`
-/// in dead.ts.
+/// Where folding a component's `{#if}` chains leaves its source.
 #[derive(Default)]
 pub(crate) struct FoldSpans {
     /// Markup that vanishes from the output.
@@ -271,8 +271,8 @@ pub(crate) struct FoldSpans {
 /// IfBlock's `raw` bridge. That split is deliberate and permanent: the hybrid IR types
 /// only the template STRUCTURE, keeping embedded JS (the `{#if}` test, `decide_chain`'s
 /// evaluation) as Value, and there are few if-blocks per file so the walk — not
-/// `decide_chain` — is the hot path. Reproduces `collect_dead` exactly and is pinned
-/// byte-for-byte to it by the parity test + the shake corpus.
+/// `decide_chain` — is the hot path. Reproduces `collect_dead` exactly; a test in
+/// `ir.rs` pins the two together.
 pub(crate) fn compute_fold_spans_ir(
     fragment: &crate::ir::Fragment,
     env: &Env,

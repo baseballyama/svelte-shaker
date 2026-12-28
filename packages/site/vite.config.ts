@@ -23,6 +23,9 @@ export default defineConfig({
       compiler,
     }),
   ],
-  // The shaker engine and svelte/compiler are bundled for the browser.
-  optimizeDeps: { include: ['svelte-shaker', 'svelte/compiler'] },
+  // svelte/compiler is bundled for the browser.  The engine must not be prebundled: it finds
+  // its WebAssembly file next to itself.  The same goes for prerendering, where Vite would
+  // bundle a workspace package.
+  optimizeDeps: { include: ['svelte/compiler'], exclude: ['svelte-shaker'] },
+  ssr: { external: ['svelte-shaker'] },
 });

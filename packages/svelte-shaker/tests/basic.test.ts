@@ -1,9 +1,7 @@
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { svelteShaker } from '../src/index';
-import { fsResolve } from '../src/scan';
-import { analyze } from '../src/analyze';
+import { svelteShaker, fsResolve, analyze } from './engine';
 import { assertCompiles, cleanTmp, renderHtml, renderHtmlRaw, renderGraphHtml } from './diff';
 
 const FIXTURES = resolve(__dirname, 'fixtures');
@@ -112,8 +110,7 @@ describe('svelte-shaker / soundness (differential SSR)', () => {
     expect(plan.constFold.has('b')).toBe(true);
     expect(plan.constFold.get('b')).toBe(2);
     expect(plan.constFold.has('a')).toBe(false);
-    expect(plan.valueSets.get('a')!.top).toBe(true); // pre-spread -> Unknown
-    expect(plan.valueSets.get('b')!.top).toBe(false);
+    expect(plan.narrow.has('a')).toBe(false); // pre-spread -> Unknown
 
     const out = await svelteShaker(entry, fsResolve, readFile);
     const shaken = out[join(dir, 'input', 'C.svelte')]!;

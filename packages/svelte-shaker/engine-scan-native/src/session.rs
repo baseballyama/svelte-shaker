@@ -1,36 +1,24 @@
-//! `ShakeSession` — the native full-shake session.
-//!
-//! Two stages, so a Svelte AST never crosses the JS boundary:
-//!  1. `parse` parses every file with rsvelte ONCE and keeps its AST (as the
-//!     svelte/compiler-shaped JSON the engine reads).
-//!  2. `shake({ edges, entries, escaped, mono, forceBail })` runs the whole-program
-//!     shake + monomorphization over the retained ASTs through the environment-free
-//!     engine-rs cores, and returns only the edits (`{ files: { id: code },
-//!     variants }`). The monomorphization net-win gate's compiled-byte size proxy is
-//!     computed in-process by rsvelte ({@link own_size}) — NO JS compiler callback.
-//!
-//! Soundness is layered exactly like the JS driver (`src/native-engine.ts` +
-//! `src/revert-cascade.ts`):
-//!  - INNER cascade (here): after each shake, re-parse every emitted file with
-//!    rsvelte; any file whose changed output no longer parses is force-bailed and
-//!    the whole shake re-run, up to `MAX_REVERT_ITERATIONS`, else a whole-program
-//!    no-op. Fast, because the re-parse stays in Rust.
-//!  - OUTER validation (JS driver): a final svelte/compiler check on the changed
-//!    files is the AUTHORITY; a residual failure is fed back as `forceBail`. Kept
-//!    in JS on purpose — svelte/compiler, not rsvelte, decides what is valid.
+//! A program loaded into the engine.  Its graph is linked and its components are parsed once,
+//! and the ASTs stay here, so none crosses the boundary to JS.
 
+use std::collections::BTreeMap;
+
+use hashbrown::HashSet;
 use rayon::prelude::*;
 use rsvelte_svelte_compile::{compile, CompileOptions, Target};
-use serde_json::{json, Map, Value};
-use svelte_shaker_engine::{shake_program_with_mono_value, MonoOptions, ShakeFile};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use svelte_shaker_engine::link::{link_graph, CapturedGraph, Program};
+use svelte_shaker_engine::{
+    explain_program, shake_program, Explanation, MonoOptions, ProgramInput, ShakeFile, Shaken,
+};
 
 use crate::deep_stack::DeepStack;
 use crate::parse::{parse_to_value, parses};
 use crate::{from_json, to_json};
 
-/// How many times the inner cascade re-runs after force-bailing unparseable output
-/// before falling back to a whole-program no-op. MUST equal the JS
-/// `MAX_REVERT_ITERATIONS` (src/revert-cascade.ts) so the two converge identically.
+/// How many times a shake is run again without the components whose output does not parse.
+/// Each run can only leave more of them alone, so a few settle any real case.
 const MAX_REVERT_ITERATIONS: usize = 3;
 
 /// The monomorphization net-win gate's per-module compiled-byte size proxy: the length of
@@ -53,176 +41,225 @@ fn own_size(id: &str, source: &str) -> Option<f64> {
     }
 }
 
-/// One retained file: its source plus the AST the engine shakes (svelte/compiler
-/// JSON shape, UTF-16 offsets — exactly what the JS engine consumes).
-struct StoredFile {
-    id: String,
+#[derive(Deserialize)]
+struct LoadInput {
+    graph: CapturedGraph,
+    /// Components to leave as written, by module id.
+    preserved: Vec<String>,
+}
+
+/// What the engine made of a graph.  Every id is a module id.
+#[derive(Serialize)]
+struct Loaded<'a> {
+    /// The components it analyzes.
+    components: Vec<&'a str>,
+    /// Those it cannot parse, and so knows nothing about.
+    unparsed: Vec<String>,
+    edges: Vec<LoadedEdge<'a>>,
+    /// Components with a consumer the engine cannot see.
+    escaped: Vec<&'a str>,
+}
+
+/// In `from`, the tag `local` renders `to`.
+#[derive(Serialize)]
+struct LoadedEdge<'a> {
+    from: &'a str,
+    local: &'a str,
+    to: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShakeOptions {
+    mono: MonoOptions,
+    /// Components to leave as written because their output was not valid, by module id.
+    force_bail: Vec<String>,
+}
+
+#[derive(Default, Serialize)]
+struct ShakeOutput<'a> {
+    /// New source by module id, for the components that changed.
+    changed: BTreeMap<&'a str, String>,
+    variants: Vec<VariantOutput<'a>>,
+    /// Why the props of a component stay as written, by module id.
+    bailed: BTreeMap<&'a str, Vec<String>>,
+}
+
+#[derive(Serialize)]
+struct VariantOutput<'a> {
+    /// What the changed components import it by.
+    specifier: String,
+    /// The module it is a specialized copy of.
+    module: &'a str,
+    /// Tells the copies of one module apart.
+    n: usize,
     code: String,
-    /// `Value::Null` when rsvelte cannot parse the file: the engine then skips it.
-    ast: Value,
 }
 
-/// Parse a batch of `{ id, code }` inputs across cores, preserving input order
-/// (`into_par_iter().collect()` keeps it — the shake iterates `self.files` in program order).
-fn parse_batch(files: Vec<Value>) -> Vec<StoredFile> {
-    let build = |mut f: Value| -> StoredFile {
-        // The input object is owned and discarded after this call. Move both strings
-        // out of its Value slots so parse+retain never duplicates whole-program
-        // source merely to cross from the JSON envelope into StoredFile.
-        let mut take_string = |key: &str| match f.get_mut(key).map(Value::take) {
-            Some(Value::String(value)) => value,
-            _ => String::new(),
-        };
-        let id = take_string("id");
-        let code = take_string("code");
-        let ast = parse_to_value(&code).unwrap_or(Value::Null);
-        StoredFile { id, code, ast }
-    };
-    files.into_par_iter().map(build).collect()
-}
-
-fn take_array(input: &mut Value, key: &str) -> Vec<Value> {
-    match input.get_mut(key).map(Value::take) {
-        Some(Value::Array(a)) => a,
-        _ => Vec::new(),
-    }
+#[derive(Serialize)]
+struct ExplainOutput<'a> {
+    module: &'a str,
+    #[serde(flatten)]
+    explanation: Explanation,
 }
 
 pub struct ShakeSession {
-    /// Retained files in input order (the engine iterates files in this order, and
-    /// the mono variant ids key off the first caller — so order must match the JS
-    /// program input for byte-identical output).
-    files: Vec<StoredFile>,
+    program: Program,
+    /// The AST of each component of `program`, in the shape of svelte/compiler's.
+    asts: Vec<Value>,
     /// Every walk over an AST runs here.
     stack: DeepStack,
 }
 
 impl ShakeSession {
     pub fn new() -> Result<Self, String> {
-        Ok(ShakeSession { files: Vec::new(), stack: DeepStack::new(DeepStack::ALL_CORES)? })
+        let program = Program { components: Vec::new(), edges: Vec::new(), escaped: HashSet::new() };
+        Ok(ShakeSession { program, asts: Vec::new(), stack: DeepStack::new(DeepStack::ALL_CORES)? })
     }
 
-    /// Parse + retain every file, replacing any previously retained set. `input_json` is
-    /// `{ files: [{ id, code }] }`; returns `{ files: [{ id, parseError }] }`.
-    pub fn parse(&mut self, input_json: &str) -> Result<String, String> {
-        let mut input = from_json::<Value>(input_json, "session.parse: input")?;
-        let files = take_array(&mut input, "files");
-        self.files = self.stack.run(|| parse_batch(files));
-        let parsed: Vec<Value> = self
-            .files
-            .iter()
-            .map(|f| json!({ "id": f.id, "parseError": f.ast.is_null() }))
+    /// Link and parse the program of `{ graph, preserved }`; returns [`Loaded`].
+    ///
+    /// A component that does not parse has call sites nobody can read, so the graph is linked
+    /// again without what was known about it: everything it imports then escapes.
+    pub fn load(&mut self, input_json: &str) -> Result<String, String> {
+        let LoadInput { mut graph, preserved } = from_json(input_json, "session.load")?;
+        let mut unparsed = Vec::new();
+        (self.program, self.asts) = self.stack.run(|| {
+            let program = link_graph(&graph, &preserved);
+            let asts: Vec<Option<Value>> =
+                program.components.par_iter().map(|c| parse_to_value(&c.code)).collect();
+            let mut parsed = hashbrown::HashMap::with_capacity(asts.len());
+            for (component, ast) in program.components.iter().zip(asts) {
+                match ast {
+                    Some(ast) => {
+                        parsed.insert(component.module.clone(), ast);
+                    }
+                    None => unparsed.push(component.module.clone()),
+                }
+            }
+            let program = if unparsed.is_empty() {
+                program
+            } else {
+                graph.forget(&unparsed.iter().cloned().collect());
+                link_graph(&graph, &preserved)
+            };
+            // Forgetting only ever removes components from the program.
+            let asts = program.components.iter().map(|c| parsed.remove(&c.module).unwrap());
+            let asts = asts.collect();
+            (program, asts)
+        });
+        to_json(&self.loaded(unparsed))
+    }
+
+    fn loaded(&self, unparsed: Vec<String>) -> Loaded<'_> {
+        let modules = self.modules();
+        let program = &self.program;
+        Loaded {
+            components: program.components.iter().map(|c| c.module.as_str()).collect(),
+            unparsed,
+            edges: program
+                .edges
+                .iter()
+                .map(|e| LoadedEdge {
+                    from: modules[e.from.as_str()],
+                    local: &e.local,
+                    to: modules[e.to.as_str()],
+                })
+                .collect(),
+            escaped: program.escaped.iter().map(|id| modules[id.as_str()]).collect(),
+        }
+    }
+
+    /// Shake the loaded program with `{ mono, forceBail }`; returns [`ShakeOutput`].
+    pub fn shake(&self, options_json: &str) -> Result<String, String> {
+        let ShakeOptions { mono, force_bail } = from_json(options_json, "session.shake")?;
+        let force_bail: HashSet<String> = force_bail.into_iter().collect();
+        let mut bailed: HashSet<String> = (self.program.components.iter())
+            .filter(|c| force_bail.contains(&c.module))
+            .map(|c| c.id.clone())
             .collect();
-        to_json(&json!({ "files": parsed }))
-    }
-
-    /// Whole-program shake + monomorphization over the retained ASTs. `config_json`
-    /// is `{ edges, entries?, escaped?, mono?, forceBail? }`. The net-win gate's
-    /// compiled-byte size proxy is computed IN RUST ({@link own_size}, rsvelte's
-    /// client codegen) — unlike the JS engine, the native path makes NO callback
-    /// into a JS compiler. Returns `{ files: { id: code }, variants: { specifier:
-    /// code } }`.
-    pub fn shake(&self, config_json: &str) -> Result<String, String> {
-        let config = from_json::<Value>(config_json, "session.shake: config")?;
-        self.stack.run(|| self.shake_retained(config))
-    }
-}
-
-impl ShakeSession {
-    fn shake_retained(&self, mut config: Value) -> Result<String, String> {
-        let opts = MonoOptions::from_value(config.get("mono").unwrap_or(&Value::Null));
-
-        // Borrow the retained ASTs into the core's `files` slice — no full-program AST
-        // clone at the boundary, and the engine makes none either. The
-        // engine config (`edges`/`entries`/`escaped`/`forceBail`) carries no ASTs, so
-        // rebuilding it per cascade pass is cheap.
-        let files: Vec<ShakeFile> =
-            self.files.iter().map(|f| ShakeFile { id: &f.id, ast: &f.ast, code: &f.code }).collect();
-        // `config` is a short-lived local; move each array out (leaving `Null`)
-        // instead of deep-cloning it. `forceBail`/`mono` are read separately below and
-        // are untouched by these takes.
-        let mut take_array =
-            |key: &str| config.get_mut(key).map(Value::take).unwrap_or_else(|| Value::Array(vec![]));
-        let mut cfg_map = Map::new();
-        cfg_map.insert("edges".into(), take_array("edges"));
-        cfg_map.insert("entries".into(), take_array("entries"));
-        cfg_map.insert("escaped".into(), take_array("escaped"));
-        let mut engine_config = Value::Object(cfg_map);
-
-        // Seed force-bail with any ids the JS outer validation already rejected.
-        let mut force_bail: Vec<String> = config
-            .get("forceBail")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
-
-        // The size proxy is computed in-process by rsvelte ({@link own_size}), so
-        // unlike the JS path there is no JS callback to marshal and no thread
-        // constraint. The monomorphization gate (`net_win`) still calls it only from
-        // the SEQUENTIAL stage, but that is now incidental rather than required.
-        let mut own_size_cb = |id: &str, src: &str| -> Option<f64> { own_size(id, src) };
-
-        // One shake pass at the given force-bail set. Only `forceBail` changes between
-        // passes; the borrowed `files` and the rest of the config are reused as-is, so
-        // the ASTs are never re-cloned at the boundary.
-        let emit = |engine_config: &mut Value,
-                    force_bail: &[String],
-                    cb: &mut dyn FnMut(&str, &str) -> Option<f64>|
-         -> Value {
-            engine_config["forceBail"] =
-                Value::Array(force_bail.iter().map(|s| Value::String(s.clone())).collect());
-            shake_program_with_mono_value(&files, engine_config, &opts, cb)
-        };
-
-        let mut last = emit(&mut engine_config, &force_bail, &mut own_size_cb);
-        for _ in 0..MAX_REVERT_ITERATIONS {
-            let failed = self.unparseable(&last);
-            if failed.is_empty() {
-                return self.finish(last);
+        self.stack.run(|| {
+            for _ in 0..=MAX_REVERT_ITERATIONS {
+                let shaken = self.with_input(|input| {
+                    shake_program(input, &bailed, &mono, &mut |id, code| own_size(id, code))
+                });
+                let invalid = self.unparseable(&shaken);
+                if invalid.is_empty() {
+                    return to_json(&self.output(shaken));
+                }
+                bailed.extend(invalid);
             }
-            force_bail.extend(failed);
-            last = emit(&mut engine_config, &force_bail, &mut own_size_cb);
-        }
-        if self.unparseable(&last).is_empty() {
-            return self.finish(last);
-        }
-
-        // Never converged: whole-program no-op — every file reverts to its original
-        // (always sound). Keep the last pass's `variants`; the untouched owner files
-        // import none of them, so they are simply never requested.
-        let mut files = Map::new();
-        for f in &self.files {
-            files.insert(f.id.clone(), Value::String(f.code.clone()));
-        }
-        let variants = last.get("variants").cloned().unwrap_or_else(|| json!({}));
-        to_json(&json!({ "files": Value::Object(files), "variants": variants }))
+            to_json(&ShakeOutput::default())
+        })
     }
 
-    /// The retained ids whose emitted output changed AND no longer re-parses.
-    fn unparseable(&self, result: &Value) -> Vec<String> {
-        let files = match result.get("files").and_then(Value::as_object) {
-            Some(f) => f,
-            None => return Vec::new(),
-        };
-        let mut failed = Vec::new();
-        for f in &self.files {
-            match files.get(&f.id).and_then(Value::as_str) {
-                Some(code) if code != f.code && !parses(code) => failed.push(f.id.clone()),
-                _ => {}
-            }
-        }
-        failed
+    /// What is known about the props of every component; returns a list of [`ExplainOutput`].
+    pub fn explain(&self) -> Result<String, String> {
+        self.stack.run(|| {
+            let modules = self.modules();
+            let explained: Vec<ExplainOutput> = self
+                .with_input(explain_program)
+                .into_iter()
+                .map(|explanation| ExplainOutput {
+                    module: modules[explanation.id.as_str()],
+                    explanation,
+                })
+                .collect();
+            to_json(&explained)
+        })
     }
 
-    fn finish(&self, result: Value) -> Result<String, String> {
-        to_json(&result)
+    /// Module id by the engine's id.
+    fn modules(&self) -> hashbrown::HashMap<&str, &str> {
+        self.program.components.iter().map(|c| (c.id.as_str(), c.module.as_str())).collect()
+    }
+
+    fn with_input<T>(&self, run: impl FnOnce(&ProgramInput) -> T) -> T {
+        let Program { components, edges, escaped } = &self.program;
+        let files: Vec<ShakeFile> = components
+            .iter()
+            .zip(&self.asts)
+            .map(|(c, ast)| ShakeFile { id: &c.id, ast, code: &c.code })
+            .collect();
+        run(&ProgramInput { files: &files, edges, escaped })
+    }
+
+    /// The ids of the components whose changed source does not parse.
+    fn unparseable(&self, shaken: &Shaken) -> Vec<String> {
+        self.program
+            .components
+            .par_iter()
+            .filter(|c| shaken.files[&c.id] != c.code && !parses(&shaken.files[&c.id]))
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    fn output(&self, mut shaken: Shaken) -> ShakeOutput<'_> {
+        let modules = self.modules();
+        let changed = (self.program.components.iter())
+            .filter_map(|c| Some((c.module.as_str(), shaken.files.remove(&c.id)?, &c.code)))
+            .filter(|(_, code, original)| code != *original)
+            .map(|(module, code, _)| (module, code))
+            .collect();
+        let variants = (shaken.variants.into_iter())
+            .map(|v| VariantOutput {
+                module: modules[v.component.as_str()],
+                specifier: v.specifier,
+                n: v.n,
+                code: v.code,
+            })
+            .collect();
+        let bailed = (shaken.bailed.into_iter())
+            .map(|(id, reasons)| (modules[id.as_str()], reasons))
+            .collect();
+        ShakeOutput { changed, variants, bailed }
     }
 }
 
 impl Drop for ShakeSession {
     /// Dropping an AST recurses over it too.
     fn drop(&mut self) {
-        let files = std::mem::take(&mut self.files);
-        self.stack.run(|| drop(files));
+        let asts = std::mem::take(&mut self.asts);
+        self.stack.run(|| drop(asts));
     }
 }

@@ -1,7 +1,7 @@
 // Runs the svelte-shaker engine entirely in the browser over an in-memory file
 // map, then measures the result by compiling the *reachable* components with
 // svelte/compiler and summing bytes — so the bundle-size win is real, not faked.
-import { svelteShakerWithMono, analyze, type ComponentId } from 'svelte-shaker';
+import { shake as shakeGraph, type SourceModule } from 'svelte-shaker';
 import { compile, parse } from 'svelte/compiler';
 
 export type Files = Record<string, string>; // 'App.svelte' -> source
@@ -32,7 +32,7 @@ function dirOf(id: string): string {
 
 /** Resolve `./Child.svelte` (and synthetic variant ids) within the file map. */
 function makeResolve(keys: () => Set<string>) {
-  return (source: string, importer: ComponentId): ComponentId | null => {
+  return (source: string, importer: string): string | null => {
     if (keys().has(source)) return source; // synthetic (e.g. a monomorphization variant id)
     if (!source.startsWith('.')) return null;
     const parts = `${dirOf(importer)}/${source}`.split('/');
@@ -51,22 +51,14 @@ function makeResolve(keys: () => Set<string>) {
 
 export async function shake(files: Files): Promise<ShakeOutput> {
   const resolve = makeResolve(() => new Set(Object.keys(files)));
-  const readFile = (id: ComponentId) => {
-    const code = files[id];
-    if (code === undefined) throw new Error(`not found: ${id}`);
-    return code;
-  };
-
   try {
-    const { plans } = await analyze(ENTRY, resolve, readFile);
-
-    const out = await svelteShakerWithMono(ENTRY, resolve, readFile, {
-      enabled: true,
-      maxVariants: 16,
-      minSavings: 0,
+    const modules = Object.entries(files).map(([id, code]): SourceModule => {
+      const imports = importSources(code, id).map((source) => [source, resolve(source, id)]);
+      return { id, kind: 'svelte', code, imports: Object.fromEntries(imports) };
     });
+    const out = await shakeGraph({ modules }, { monomorphize: { maxVariants: 16 } });
     const shaken = out.files;
-    const variants = [...out.mono.variants.values()].map(({ id, code }) => ({ id, code }));
+    const variants = out.variants.map(({ specifier, code }) => ({ id: specifier, code }));
 
     const before = measure(files, {});
     const afterMap: Files = { ...shaken };
@@ -76,9 +68,9 @@ export async function shake(files: Files): Promise<ShakeOutput> {
     const afterLive = reachable(afterMap);
     const dropped = [...reachable(files)].filter((id) => !afterLive.has(id));
 
-    const bailed = [...plans.values()]
-      .filter((plan) => plan.bail)
-      .map((plan) => `${short(plan.id)} (${plan.reasons[0] ?? 'unsafe'})`);
+    const bailed = Object.entries(out.kept).map(
+      ([id, reasons]) => `${short(id)} (${reasons[0] ?? 'unsafe'})`,
+    );
     return { shaken, variants, dropped, before, after, bailed };
   } catch (err) {
     const empty: Sizes = { js: 0, css: 0, modules: 0 };
@@ -164,6 +156,16 @@ function renderedChildren(
     }
   });
   return out;
+}
+
+/** Every module `code` names, dynamic imports included. */
+function importSources(code: string, id: string): string[] {
+  const sources: string[] = [];
+  walk(parse(code, { modern: true, filename: id }), (node: any) => {
+    const importing = node.type?.startsWith('Import') || node.type?.startsWith('Export');
+    if (importing && typeof node.source?.value === 'string') sources.push(node.source.value);
+  });
+  return sources;
 }
 
 function walk(node: any, visit: (n: any) => void): void {

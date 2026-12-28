@@ -5,10 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { build, type Rollup } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { shaker } from '../src/vite';
-import { svelteShaker } from '../src/index';
-import { fsResolve } from '../src/scan';
-import { analyze } from '../src/analyze';
-import { computePossibleClasses } from '../src/css';
+import { svelteShaker, fsResolve, analyze } from './engine';
 import { assertCompiles, cleanTmp, renderHtml } from './diff';
 
 // ----------------------------------------------------------------------
@@ -98,19 +95,14 @@ describe('svelte-shaker / CSS rule removal (engine)', () => {
   const readFile = (id: string) => readFileSync(id, 'utf-8');
   const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'css-variant');
 
-  it('possible class set is bounded and excludes danger/ghost', async () => {
+  it('the variants that occur are known, and exclude danger/ghost', async () => {
     const entry = join(FIXTURE, 'input', 'App.svelte');
-    const { models, plans } = await analyze(entry, fsResolve, readFile);
+    const { plans } = await analyze(entry, fsResolve, readFile);
     const btnId = join(FIXTURE, 'input', 'Btn.svelte');
-    const model = models.get(btnId)!;
     const plan = plans.get(btnId)!;
 
     // The narrowed value set is what makes the class set enumerable.
     expect([...(plan.narrow.get('variant') ?? [])].sort()).toEqual(['primary', 'secondary']);
-
-    const possible = computePossibleClasses(model, plan);
-    expect(possible.unbounded).toBe(false);
-    expect([...possible.classes].sort()).toEqual(['btn', 'btn-primary', 'btn-secondary']);
   });
 
   it('drops only the unreachable rules and the result still compiles', async () => {

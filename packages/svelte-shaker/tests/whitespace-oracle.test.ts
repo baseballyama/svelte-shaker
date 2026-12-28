@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { svelteShaker } from '../src/index';
+import { svelteShaker } from './engine';
 import { assertCompiles, cleanTmp, renderHtml, renderHtmlRaw } from './diff';
 
 /** Shake a tiny in-memory program and return the shaken source per file. */

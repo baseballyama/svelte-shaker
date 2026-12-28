@@ -124,26 +124,10 @@ importers:
         version: 8.3.5(@types/node@24.19.2)
 
   packages/svelte-shaker:
-    dependencies:
-      '@rsvelte/compiler':
-        specifier: 0.12.6
-        version: 0.12.6(svelte@5.63.0)
-      magic-string:
-        specifier: ^1.4.5
-        version: 1.4.5
-      picomatch:
-        specifier: ^4.0.7
-        version: 4.0.7
-      zimmerframe:
-        specifier: ^1.1.5
-        version: 1.1.5
     devDependencies:
       '@sveltejs/vite-plugin-svelte':
         specifier: ^7.4.0
         version: 7.4.0(svelte@5.63.0)(vite@8.3.5(@types/node@24.19.2))
-      '@types/picomatch':
-        specifier: 4.0.3
-        version: 4.0.3
       svelte:
         specifier: 5.63.0
         version: 5.63.0
@@ -153,10 +137,6 @@ importers:
       vite:
         specifier: ^8.3.5
         version: 8.3.5(@types/node@24.19.2)
-    optionalDependencies:
-      svelte-shaker-engine-scan-native:
-        specifier: ~0.5.0
-        version: 0.5.0
 
 packages:
 
@@ -557,15 +537,6 @@ packages:
       tsrs:
         optional: true
 
-  '@rsvelte/compiler@0.12.6':
-    resolution: {integrity: sha512-XT5kqbtR+z/s0l49rEinAAc9JkxTFfeSaOvSJ3g1+SAUehGVbp8noks2WQEPnEiwgvS+JE1npfHPizJ6/SbRPw==}
-    hasBin: true
-    peerDependencies:
-      svelte: ^5.0.0
-    peerDependenciesMeta:
-      svelte:
-        optional: true
-
   '@rsvelte/rsvelte-darwin-arm64@0.12.0':
     resolution: {integrity: sha512-r08bvy0SB7zLOGfrB+aqSu7qQ79lBIAjy+9LvWx5tspS/gD+AlAJYXPuH4brIfFeVjL7wuT0ySxUB61zDsSWRg==}
     cpu: [arm64]
@@ -758,9 +729,6 @@ packages:
 
   '@types/node@24.19.2':
     resolution: {integrity: sha512-93d49wCWJkCyN87MxLpNN6KXPCwFw7bVUg79mGUV1OS40JGWwVCr8n61DXCSqz7CV6/VfPkb7xec7uP2M+QHWQ==}
-
-  '@types/picomatch@4.0.3':
-    resolution: {integrity: sha512-iG0T6+nYJ9FAPmx9SsUlnwcq1ZVRuCXcVEvWnntoPlrOpwtSTKNDC9uVAxTsC3PUvJ+99n4RpAcNgBbHX3JSnQ==}
 
   '@types/unist@3.0.3':
     resolution: {integrity: sha512-ko/gIFJRv177XgZsZcBwnqJN5x/Gien8qNOn0D5bQU/zAzVf9Zt3BlcUiLqhV9y4ARk0GbT3tnUiPNgnTXzc/Q==}
@@ -1353,9 +1321,6 @@ packages:
   magic-string@0.30.21:
     resolution: {integrity: sha512-vd2F4YUyEXKGcLHoq+TEyCjxueSeHnFxyyjNp80yg0XV4vUhnDer/lvvlqM/arB5bXQN5K2/3oinyCRyx8T2CQ==}
 
-  magic-string@1.4.5:
-    resolution: {integrity: sha512-oLLC2+YvQUfAa+vxoufE/yc1icb87M9iXIRqAoR/2EhE/8cb3SF/+Gi0c2By1B+5Vz2e2vQtUvHiu1+63Znh+w==}
-
   mdast-util-to-hast@13.2.1:
     resolution: {integrity: sha512-cctsq2wp5vTsLIcaymblUriiTcZd0CwWtCbLvrOzYCDZoWyMNV8sZ7krj09FSnsiJi3WVsHLM4k6Dq/yaPyCXA==}
 
@@ -1630,10 +1595,6 @@ packages:
 
   style-to-object@1.0.14:
     resolution: {integrity: sha512-LIN7rULI0jBscWQYaSswptyderlarFkjQ+t79nzty8tcIAceVomEVlLzH5VP4Cmsv6MtKhs7qaAiwlcp+Mgaxw==}
-
-  svelte-shaker-engine-scan-native@0.5.0:
-    resolution: {integrity: sha512-0hvg9b9EPolU40I/C+hyV3t0I03z7JOHyNKzVu1BqVOLims2f8wxZY0WwuAZj9WFr7Ak2lFM/LjXnIP4qfq4ww==}
-    engines: {node: '>=22.23.1'}
 
   svelte-toolbelt@0.7.1:
     resolution: {integrity: sha512-HcBOcR17Vx9bjaOceUvxkY3nGmbBmCBBbuWLLEWO6jtmWH8f/QoWmbyUfQZrpDINH39en1b8mptfPQT9VKQ1xQ==}
@@ -2245,10 +2206,6 @@ snapshots:
       '@rsvelte/cli-win32-x64-msvc': 0.12.0
       tsrs: 7.1.0
 
-  '@rsvelte/compiler@0.12.6(svelte@5.63.0)':
-    optionalDependencies:
-      svelte: 5.63.0
-
   '@rsvelte/rsvelte-darwin-arm64@0.12.0':
     optional: true
 
@@ -2407,8 +2364,6 @@ snapshots:
   '@types/node@24.19.2':
     dependencies:
       undici-types: 7.24.6
-
-  '@types/picomatch@4.0.3': {}
 
   '@types/unist@3.0.3': {}
 
@@ -2843,10 +2798,6 @@ snapshots:
     dependencies:
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  magic-string@1.4.5:
-    dependencies:
-      '@jridgewell/sourcemap-codec': 1.6.0
-
   mdast-util-to-hast@13.2.1:
     dependencies:
       '@types/hast': 3.0.5
@@ -3130,9 +3081,6 @@ snapshots:
   style-to-object@1.0.14:
     dependencies:
       inline-style-parser: 0.2.7
-
-  svelte-shaker-engine-scan-native@0.5.0:
-    optional: true
 
   svelte-toolbelt@0.7.1(svelte@5.63.0):
     dependencies:

@@ -19,8 +19,9 @@ a transform is safe, it leaves the code untouched (bails). See
 
 - **Language**: TypeScript (ESM, `strict` via `@tsconfig/strictest`).
 - **Repo**: pnpm workspace monorepo (`pnpm@9`, Node `>=22`).
-- **Engine runtime deps**: `magic-string`, `zimmerframe`. Peer: `svelte@^5`.
-- **Build**: Rollup. **Test**: Vitest. **Lint**, **format** and **types**: `rsvelte`
+- **Engine**: Rust (`rsvelte` crates), built as a native addon and as WebAssembly. The npm
+  package has no runtime deps. Peer: `svelte@^5`.
+- **Build**: tsdown and cargo. **Test**: Vitest. **Lint**, **format** and **types**: `rsvelte`
   (`@rsvelte/cli`; reads `.oxlintrc.json` and `.oxfmtrc.json`, covers `.svelte`).
 - **Release**: Changesets → npm, published from GitHub Actions via OIDC
   (`.github/workflows/release.yml`).
@@ -29,21 +30,22 @@ a transform is safe, it leaves the code untouched (bails). See
 
 | Path                                   | What it is                                                       | Published? |
 | -------------------------------------- | --------------------------------------------------------------- | ---------- |
-| `packages/svelte-shaker`               | The engine + `svelte-shaker/vite` and `svelte-shaker/node` entries | **yes**  |
+| `packages/svelte-shaker`               | The engine + `svelte-shaker/vite` and `svelte-shaker/lint` entries | **yes**  |
 | `packages/example`                     | Tiny app used as an end-to-end shake fixture                    | no (`private`) |
 | `packages/e2e`                         | Differential SSR harness: builds a realistic app (incl. library `.svelte` deps) with/without the shaker and asserts byte-equal HTML | no (`private`) |
 | `packages/site`                        | In-browser playground (SvelteKit + rsvelte), deployed to Pages  | no (`private`) |
 
-The engine is split into an environment-free **Engine** (Svelte-aware analysis +
-transform behind a stable IR — no `fs`/`path`) and a thin **Shell** (the
-Vite plugin that owns file IO and module resolution), so the core can
-later be ported to Rust. Keep that boundary: do not reach for Node APIs inside
-the Engine.
+The code is split into an environment-free **Engine** (`engine-rs`, driven by
+`engine-scan-native`: Svelte-aware analysis + transform, no IO) and a thin **Shell** (`src`:
+the Vite plugin, the linter API and the CLI, which own file IO and module resolution).
+Only JSON crosses between them. Keep that boundary: the Engine also runs in the browser.
 
 ## Commands
 
 ```sh
-pnpm build           # build the engine (rollup -c) — needed before typecheck
+pnpm --filter svelte-shaker build:wasm    # the engine as WebAssembly — needed before build
+pnpm --filter svelte-shaker build:native  # the engine as a native addon — what tests use by default
+pnpm build           # build the npm package — needed before typecheck
 pnpm test            # vitest run (engine)
 pnpm typecheck       # rsvelte typecheck, then `check` in each package with .svelte files
 pnpm lint            # rsvelte lint

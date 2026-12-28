@@ -1,4 +1,4 @@
-//! Edit application over `MagicEdit` (transform.ts): fold if-chains and ternaries,
+//! The source edits of the shake, over `MagicEdit`: fold if-chains and ternaries,
 //! substitute folded-prop references, drop `$props()` entries and call-site
 //! attributes.  Shares `decide_chain` with the analysis so folds never disagree.
 
@@ -21,8 +21,8 @@ pub(crate) fn is_ws_u16(u: u16) -> bool {
     u == b' ' as u16 || u == b'\t' as u16 || u == b'\n' as u16 || u == b'\r' as u16
 }
 
-/// `substitutedSlice`: the source for `[from,to)` with every folded-prop reference
-/// inside `roots` replaced by its literal.
+/// The source for `[from,to)` with every folded-prop reference inside `roots` replaced
+/// by its literal.
 pub(crate) fn substituted_slice(edits: &MagicEdit, from: i64, to: i64, roots: &[&Value], env: &Env) -> String {
     if env.is_empty() {
         return edits.slice(from as usize, to as usize);
@@ -84,8 +84,7 @@ pub(crate) fn is_preserve_element(node: &Value) -> bool {
 
 /// Node types that reset the content-model parent to "unknown" (text allowed
 /// again), mirroring svelte's `parent_element: null` reset in the SvelteElement /
-/// SvelteFragment / SnippetBlock / Component visitors.  See transform.ts
-/// `PARENT_ELEMENT_RESET`.
+/// SvelteFragment / SnippetBlock / Component visitors.
 pub(crate) fn is_parent_element_reset(node: &Value) -> bool {
     matches!(
         type_of(node),
@@ -94,11 +93,10 @@ pub(crate) fn is_parent_element_reset(node: &Value) -> bool {
 }
 
 /// The content-model parent element a seam would land in for `node`'s children,
-/// given the element the walk is currently inside.  Mirrors svelte's
+/// given the element the walk is currently inside.  Follows svelte's
 /// `parent_element` threading: a `RegularElement` becomes the parent, the reset
 /// node types clear it, every other node (Fragment, blocks, …) inherits.  `None`
-/// means "text allowed" (root or a reset context).  See transform.ts
-/// `childParentElement`.
+/// means "text allowed" (root or a reset context).
 pub(crate) fn child_parent_element<'a>(node: &'a Value, current: Option<&'a str>) -> Option<&'a str> {
     if type_of(node) == Some("RegularElement") {
         return node.get("name").and_then(Value::as_str);
@@ -112,7 +110,8 @@ pub(crate) fn child_parent_element<'a>(node: &'a Value, current: Option<&'a str>
 /// True when an `{" "}` seam would be an invalid text child of `element`: these are
 /// svelte's `disallowed_children` entries carrying an `only` list (text is in none
 /// of them), restricted to the parts that can appear as elements inside a
-/// component.  See transform.ts `TEXT_FREE_PARENTS` / `isTextFreeParent`.
+/// component.  Svelte renders no inter-child whitespace there either, so plain
+/// deletion is right, while `{" "}` would fail to compile (`node_invalid_placement`).
 pub(crate) fn is_text_free_parent(element: Option<&str>) -> bool {
     matches!(element, Some("table" | "thead" | "tbody" | "tfoot" | "tr" | "colgroup"))
 }
@@ -149,8 +148,15 @@ pub(crate) fn has_preserve_whitespace_option(fragment: &Value) -> bool {
 
 /// Decide whether removing the chain at `siblings[index]` loses a separating
 /// space, returning the `[from, to]` span (covering the adjacent whitespace-only
-/// siblings plus the chain) to overwrite with `{" "}` if so.  See transform.ts
-/// `analyzeSeam` for the `origSpace`/`afterSpace` derivation.
+/// siblings plus the chain) to overwrite with `{" "}` if so.
+///
+/// Svelte renders a whitespace-only text node as one space only between two
+/// rendering nodes, and trims it at a fragment edge.  With `L`/`R` the chain's
+/// adjacent whitespace siblings and `P`/`N` whether a rendering sibling lies just
+/// beyond them, a space rendered before iff `(L && P) || (R && N)`, and survives
+/// plain deletion iff `P && N && (L || R)`.  A sibling already consumed by an
+/// earlier compensation counts as absent, so two adjacent dead chains never make
+/// overlapping edits.
 pub(crate) fn analyze_seam(siblings: &[Value], index: usize, span: Span, edits: &MagicEdit, dead: &[Span]) -> Option<Span> {
     let live = |node: &Value| !in_spans(node, dead);
     let left = if index >= 1 { siblings.get(index - 1) } else { None };
@@ -192,7 +198,7 @@ pub(crate) struct SeamCtx<'a> {
 const CONTENT_PLACEHOLDER: &str = "{#if false}{/if}";
 
 /// Does a sibling of the chain certainly make the component's body non-empty? Another
-/// `{#if}` may be removed too, so it does not. Mirrors whitespace.ts `hasOtherContent`.
+/// `{#if}` may be removed too, so it does not.
 fn has_other_content(seam: SeamCtx, edits: &MagicEdit) -> bool {
     seam.siblings
         .unwrap_or_default()
@@ -201,7 +207,7 @@ fn has_other_content(seam: SeamCtx, edits: &MagicEdit) -> bool {
 }
 
 /// Does this direct child of a component give it `children`? Errs towards "no" (a
-/// needless placeholder renders nothing). Mirrors whitespace.ts `isImplicitContent`.
+/// needless placeholder renders nothing).
 fn is_implicit_content(node: &Value, edits: &MagicEdit) -> bool {
     // Nodes that render nothing, or belong to something other than the default slot.
     if matches!(
@@ -219,8 +225,10 @@ fn is_component(node: &Value) -> bool {
     matches!(type_of(node), Some("Component" | "SvelteComponent" | "SvelteSelf"))
 }
 
-/// Delete a chain that renders nothing, compensating the seam (see transform.ts
-/// `removeChain`) so the rendered whitespace is unchanged.
+/// Delete a chain that renders nothing, keeping the rendered whitespace unchanged.
+/// Where the chain separated two rendering siblings through a whitespace-only text
+/// node, plain deletion would move that node to a fragment edge and lose the space,
+/// so the whole seam becomes `{" "}`: an ExpressionTag is never edge-trimmed.
 ///
 /// A component receives `children` as soon as its body holds any content, even an
 /// `{#if}` that renders nothing, and may test for it. When the chain is all that
@@ -254,7 +262,7 @@ pub(crate) fn remove_chain(removed: &[Span], span: Span, edits: &mut MagicEdit, 
 /// transition would play with the next block out instead of staying still when that one
 /// creates both. With `hidden_transitions`, anything rendered indirectly (content written
 /// in another place, or in another file) may hold one; `<svelte:component>` always may,
-/// since its component can come from anywhere. Mirrors transform.ts `needsBlock`.
+/// since its component can come from anywhere.
 fn needs_block(arm: &Value, hidden_transitions: bool) -> bool {
     if arr(arm, "nodes")
         .iter()
@@ -282,11 +290,11 @@ pub(crate) fn apply_chain(
     env: &Env,
     edits: &mut MagicEdit,
     dead: &mut Vec<Span>,
-    // Genuinely-removed spans for CSS pruning (§PR8).  `decision.removed` is the
-    // chain's never-rendered region in EVERY outcome (dead arms / dead prefix /
-    // the parts around a kept arm — never the kept arm itself), so it is exactly
-    // what CSS may exclude even when the chain collapses to a re-emitted arm whose
-    // span joins `dead`.  Mirrors the `pruned` accumulator in transform.ts.
+        // Genuinely-removed spans for CSS pruning.  `decision.removed` is the
+        // chain's never-rendered region in EVERY outcome (dead arms / dead prefix /
+        // the parts around a kept arm — never the kept arm itself), so it is exactly
+        // what CSS may exclude even when the chain collapses to a re-emitted arm whose
+        // span joins `dead`.
     pruned: &mut Vec<Span>,
     seam: SeamCtx,
 ) {
@@ -333,7 +341,7 @@ pub(crate) fn fold_if_blocks<'a>(
     set_env: &SetEnv,
     edits: &mut MagicEdit,
     dead: &mut Vec<Span>,
-    // Accumulates only the genuinely-removed spans, for CSS pruning (§PR8).
+        // Accumulates only the genuinely-removed spans, for CSS pruning.
     pruned: &mut Vec<Span>,
     seam: SeamCtx<'a>,
 ) {
@@ -378,8 +386,7 @@ pub(crate) fn fold_if_blocks<'a>(
 
 /// Does the taken arm need parentheses where the conditional stood? An arm is written
 /// with its own when it is a comma expression, which its span leaves out; and where a
-/// statement may stand, a leading `{` would open a block (`() => on ? { a } : b`). Mirrors
-/// transform.ts `needsParens`.
+/// statement may stand, a leading `{` would open a block (`() => on ? { a } : b`).
 fn needs_parens(arm: &Value, parent: Option<&Value>, edits: &MagicEdit) -> bool {
     type_of(arm) == Some("SequenceExpression")
         || (edits.unit_at(off(arm, "start") as usize) == Some(b'{' as u16)
@@ -431,7 +438,7 @@ pub(crate) fn fold_ternaries(node: &Value, parent: Option<&Value>, env: &Env, ed
 /// One folded-prop edit: overwrite `[start,end)` with `head + <literal> + tail`.
 /// A plain read has empty head/tail and the identifier's own span; a SHORTHAND
 /// position wraps the literal back into explicit `name={…}` form (see
-/// `fold_ref_for` / `collect_fold_refs`).  Mirrors `FoldRef` in transform.ts.
+/// `fold_ref_for` / `collect_fold_refs`).
 pub(crate) struct FoldRef {
     pub(crate) start: i64,
     pub(crate) end: i64,
@@ -448,8 +455,8 @@ pub(crate) struct FoldRef {
 /// The literal text a folded ref emits: the source form, but a NUMBER used as a
 /// member-access object is parenthesized so `count.toFixed()` (with `count` folded
 /// to `5000`) emits `(5000).toFixed()`, not the invalid `5000.toFixed()` (the
-/// parser reads `5000.` as a float then hits the method name). Only decimal numbers
-/// need it. Mirrors transform.ts `foldReplacement`.
+/// parser reads `5000.` as a float then hits the method name). Only a decimal integer
+/// is ambiguous, but every number is wrapped, since that is always valid.
 fn fold_source(value: &Literal, member_object: bool) -> String {
     let lit = value.to_source();
     if member_object && matches!(value, Literal::Num(_)) {
@@ -459,7 +466,7 @@ fn fold_source(value: &Literal, member_object: bool) -> String {
     }
 }
 
-/// `collectFoldRefs`: visit every folded-prop reference in `root` — plain reads,
+/// Visit every folded-prop reference in `root` — plain reads,
 /// the `class:`/`{…}` shorthands `fold_ref_for` expands, and `style:NAME`
 /// shorthands (no expression node) — calling `emit` with each edit and its node
 /// (so callers can filter on position).  Shared by the live pass and
@@ -494,7 +501,7 @@ pub(crate) fn collect_fold_refs<F: FnMut(FoldRef, &Value)>(root: &Value, env: &E
     });
 }
 
-/// `foldRefFor`: the edit to substitute a folded prop at `node`.  A plain read
+/// The edit to substitute a folded prop at `node`.  A plain read
 /// overwrites just the identifier; a SHORTHAND position expands to the explicit
 /// `name={value}` form (`class:compact` -> `class:compact={false}`, `{compact}`
 /// -> `compact={false}`) so the rewrite stays valid Svelte.
@@ -549,9 +556,9 @@ pub(crate) fn fold_ref_for(node: &Value, parent: Option<&Value>, grandparent: Op
             };
         }
     }
-    // Plain expression read: flag a member-access object (`NAME.foo`) so a folded
-    // number is parenthesized. A computed access (`NAME[i]`) needs no wrapping
-    // (`5000[i]` parses), so it stays unflagged. Mirrors transform.ts `foldRefFor`.
+        // Plain expression read: flag a member-access object (`NAME.foo`) so a folded
+        // number is parenthesized. A computed access (`NAME[i]`) needs no wrapping
+        // (`5000[i]` parses), so it stays unflagged.
     let member_object = parent.is_some_and(|p| {
         str_eq(p, "type", "MemberExpression")
             && same_node(get(p, "object"), node)
@@ -699,8 +706,11 @@ pub(crate) fn drop_props(model: &Model, drop: &HashSet<String>, edits: &mut Magi
 /// boolean shorthand / plain text / a literal expression, OR a forwarded
 /// expression the OWNER's fold env proves constant (`prop={ownerConst}`) — which
 /// phase 1 already substituted to a literal, so deleting it is exactly as sound as
-/// for a literal (interprocedural pass-through cleanup, docs §13.1). Mirrors
-/// `isSideEffectFree` in transform.ts.
+/// for a literal (interprocedural pass-through cleanup, docs §13.1).
+///
+/// Deliberately not `is_reverse_removable_value`: this drops a prop the child folded,
+/// so a bare identifier must be a proven constant; the reverse pass drops an input
+/// the child never reads, so any bare identifier read may go.
 pub(crate) fn is_side_effect_free(value: &Value, owner_env: &Env) -> bool {
     if value == &Value::Bool(true) || value.is_null() {
         return true;
@@ -761,40 +771,40 @@ pub(crate) fn remove_call_site_attributes(
 }
 
 /// Slim one component into `edits`, returning the props dropped from the
-/// `$props()` signature (mirrors `shakeBody`).
+/// `$props()` signature.
 pub(crate) fn shake_body(
     model: &Model,
     env: &Env,
     set_env: &SetEnv,
     edits: &mut MagicEdit,
     out_dead: &mut Vec<Span>,
-    // Reverse-removal regions (docs §PR4) to treat as already-dead: the fold and
-    // substitution passes skip anything inside them, so no edit lands in a span
-    // the reverse phase then deletes whole.  Empty for the mono path.
+        // Reverse-removal regions to treat as already-dead: the fold and
+        // substitution passes skip anything inside them, so no edit lands in a span
+        // the reverse phase then deletes whole.  Empty for the mono path.
     seed_dead: &[Span],
-    // EXTERNAL prop names to also drop from the `$props()` signature — the unread
-    // declared props (docs §PR7).  Folded into the SAME `drop_props` call as the
-    // const-fold drops so consecutive dropped properties tile cleanly, but NOT
-    // returned: an unread prop's call-site attributes are removed by the
-    // reverse/unread phase (spread-aware), not phase 2.  Empty for the mono path.
+        // EXTERNAL prop names to also drop from the `$props()` signature — the unread
+        // declared props.  Folded into the SAME `drop_props` call as the
+        // const-fold drops so consecutive dropped properties tile cleanly, but NOT
+        // returned: an unread prop's call-site attributes are removed by the
+        // reverse/unread phase (spread-aware), not phase 2.  Empty for the mono path.
     extra_drops: &HashSet<String>,
 ) -> HashSet<String> {
     if env.is_empty() && set_env.is_empty() {
-        // Nothing to fold or narrow: the fold-driven passes have no purchase and we
-        // skip them.  But CSS removal does NOT read the fold env — when the
-        // reverse/unread pass still deletes a region (`seed_dead`), an unbounded
-        // class source hiding in it (`class={dynamic}`, `{...rest}`) vanishes with
-        // the region (docs §PR8), so the component can become bounded and a
-        // now-unreachable rule removable.  Run `shake_css` with `seed_dead` as the
-        // pruned set and the (empty) envs — sound because the removal condition
-        // never reads the env; an empty env only makes more interpolations unbounded
-        // (strictly more conservative).  Mirrors shakeBody in transform.ts.
-        // …an unread-prop drop (docs §PR7) still edits the signature, too.
+                // Nothing to fold or narrow: the fold-driven passes have no purchase and we
+                // skip them.  But CSS removal does NOT read the fold env — when the
+                // reverse/unread pass still deletes a region (`seed_dead`), an unbounded
+                // class source hiding in it (`class={dynamic}`, `{...rest}`) vanishes with
+                // the region, so the component can become bounded and a
+                // now-unreachable rule removable.  Run `shake_css` with `seed_dead` as the
+                // pruned set and the (empty) envs — sound because the removal condition
+                // never reads the env; an empty env only makes more interpolations unbounded
+                // (strictly more conservative).
+                // …an unread-prop drop still edits the signature, too.
         if !extra_drops.is_empty() {
             drop_props(model, extra_drops, edits);
         }
         // With no reverse/unread region there is nothing to prune, so keep the
-        // original early return: the component is left byte-identical.
+        // original early return: the component is left untouched.
         if !seed_dead.is_empty() {
             shake_css(model, env, set_env, edits, seed_dead);
         }
@@ -812,10 +822,10 @@ pub(crate) fn shake_body(
     // Pre-load the reverse-removal regions so every pass below treats them as
     // already-dead and never edits inside a span the reverse phase then removes.
     let mut dead: Vec<Span> = seed_dead.to_vec();
-    // `pruned` holds only the regions that genuinely VANISH from the output (deleted
-    // `{#if}` arms + the reverse/unread `seed_dead`), as opposed to `dead`, which
-    // also holds collapse spans whose kept arm is re-emitted verbatim.  Only the
-    // vanished regions may be excluded from the CSS possible-class set (§PR8).
+        // `pruned` holds only the regions that genuinely VANISH from the output (deleted
+        // `{#if}` arms + the reverse/unread `seed_dead`), as opposed to `dead`, which
+        // also holds collapse spans whose kept arm is re-emitted verbatim.  Only the
+        // vanished regions may be excluded from the CSS possible-class set.
     let mut pruned: Vec<Span> = seed_dead.to_vec();
     let root_seam = SeamCtx {
         siblings: None,
@@ -833,10 +843,10 @@ pub(crate) fn shake_body(
         let text = format!("{}{}{}", r.head, fold_source(&local_env[&r.name], r.member_object), r.tail);
         edits.overwrite(r.start as usize, r.end as usize, &text);
     }
-    // The drop matches the destructure KEYS, so it keeps the EXTERNAL names (which
-    // is also what phase 2's call-site attribute removal consumes).  Fold the
-    // unread declared props (docs §PR7) into the SAME `drop_props` call so
-    // consecutive dropped properties tile cleanly, but return only the folded set.
+        // The drop matches the destructure KEYS, so it keeps the EXTERNAL names (which
+        // is also what phase 2's call-site attribute removal consumes).  Fold the
+        // unread declared props into the SAME `drop_props` call so
+        // consecutive dropped properties tile cleanly, but return only the folded set.
     let droppable: HashSet<String> = env.keys().cloned().collect();
     if extra_drops.is_empty() {
         drop_props(model, &droppable, edits);

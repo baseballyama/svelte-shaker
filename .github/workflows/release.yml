@@ -45,7 +45,7 @@ jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -68,6 +68,8 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - uses: ./.github/actions/build-wasm-engine
+
       # Last line of defense before publishing. Build the engine first so the
       # type-check resolves the example against fresh dist types.
       - name: Build engine
@@ -75,6 +77,8 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test
+        env:
+          SHAKER_TEST_ENGINE: wasm
 
       - name: Create Release PR or publish to npm
         id: changesets

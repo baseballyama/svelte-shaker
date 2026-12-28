@@ -1,5 +1,5 @@
 import { describe, expect, it, afterAll } from 'vitest';
-import { svelteShaker, analyze } from '../src/index';
+import { svelteShaker, analyze } from './engine';
 import { renderHtml, assertCompiles, cleanTmp } from './diff';
 import { memGraph } from './mem-graph';
 

@@ -6,28 +6,26 @@ use hashbrown::{HashMap, HashSet};
 
 use crate::ast::*;
 use crate::eval::{evaluate, Env, Literal};
+use crate::link::Edge;
 use crate::props::{count_props_calls, is_props_pattern, PropsInfo};
 
-/// Imported components LEAKED as a value bail reason (analyze.ts §4.1).
+/// Bail reason of an imported component LEAKED as a value (docs/ARCHITECTURE.md §4.1).
 pub(crate) const ESCAPE_REASON: &str = "escapes as value (e.g. <svelte:component this={X}>)";
 
-/// Bail reason for a component the JS revert cascade force-bails because its
-/// emitted source failed to re-parse (index.ts `REVERT_REASON`).
+/// Bail reason of a component the session force-bails because its emitted source
+/// failed to re-parse (`engine-scan-native/src/session.rs`).  The whole shake then
+/// reruns: a child's fold can depend on its owner's, so patching one plan is unsound.
 pub(crate) const REVERT_REASON: &str = "reverted: transform emitted unparseable source";
 
 /// Bail reason for a component with a consumer OUTSIDE the analyzed `.svelte`
-/// graph — a call site in a non-`.svelte` module the crawl cannot parse, or a
-/// user-declared `preserve` (analyze.ts §4.2, `AnalyzeInput.escaped`).  Kept
-/// byte-identical to the TS engine's `MODULE_ESCAPE_REASON` so the two engines
-/// agree.
+/// graph — a use in a module the engine cannot attribute, or a user-declared
+/// `preserve` (docs/ARCHITECTURE.md §4.2).
 pub(crate) const MODULE_ESCAPE_REASON: &str = "has a consumer outside the analyzed .svelte graph";
 
-/// Bail reason of a component whose `<style>` sits next to DOM code (analyze.ts
-/// `DOM_STYLE_REASON`).
+/// Bail reason of a component whose `<style>` sits next to DOM code.
 pub(crate) const DOM_STYLE_REASON: &str = "has a <style> and a script that changes classes or attributes";
 
-/// Bail reason of a component whose tag may denote another one (analyze.ts
-/// `REBOUND_TAG_REASON`).
+/// Bail reason of a component whose tag may denote another one.
 pub(crate) const REBOUND_TAG_REASON: &str = "is rendered under a name its owner binds again";
 
 /// The names [`template_bindings_ir`] collects, in the order it returns them.
@@ -57,7 +55,7 @@ impl Bindings {
 /// (a same-named prop is a different entity there, so it must never be folded), names
 /// read where only an identifier may stand, and names the component WRITES TO. Scopes
 /// are not modelled: a name bound ANYWHERE is treated as rebound everywhere, which only
-/// costs a fold. Mirrors `collectBindings` in model.ts.
+/// costs a fold.
 #[cfg(test)]
 pub(crate) fn template_bindings(ast: &Value) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut names = Bindings::default();
@@ -72,7 +70,7 @@ pub(crate) fn template_bindings(ast: &Value) -> (Vec<String>, Vec<String>, Vec<S
 /// same per-node visitor, so whatever embedded JS (event handlers, `{expr}`, tests,
 /// declaration tags) binds or writes is still found (the fallback invariant). `bind:` is
 /// reproduced explicitly since the IR carries it as a typed attribute, not as a walked
-/// node. Pinned byte-for-byte to `template_bindings` by the shake corpus.
+/// node. A test in `ir.rs` checks it against `template_bindings`.
 pub(crate) fn template_bindings_ir(ast: &Value, root: &crate::ir::Root) -> (Vec<String>, Vec<String>, Vec<String>) {
     use crate::ir;
     let mut names = Bindings::default();
@@ -123,8 +121,7 @@ pub(crate) fn template_bindings_ir(ast: &Value, root: &crate::ir::Root) -> (Vec<
 }
 
 /// Add the names `node` itself binds to `out`; the declarations nested in it are nodes of
-/// their own (`{@const}` and `{const}` hold a `VariableDeclaration`). Mirrors
-/// `addBoundNames` in model.ts.
+/// their own (`{@const}` and `{const}` hold a `VariableDeclaration`).
 fn add_bound_names(node: &Value, out: &mut Vec<String>) {
     match type_of(node) {
         Some("VariableDeclarator" | "ClassDeclaration" | "ClassExpression") => {
@@ -172,8 +169,7 @@ fn add_bound_names(node: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// Add the names `node` reads where only a bare identifier may stand to `out`. Mirrors
-/// `addPinnedNames` in model.ts.
+/// Add the names `node` reads where only a bare identifier may stand to `out`.
 fn add_pinned_names(node: &Value, out: &mut Vec<String>) {
     match type_of(node) {
         Some("DebugTag") => {
@@ -189,7 +185,7 @@ fn add_pinned_names(node: &Value, out: &mut Vec<String>) {
 /// Add the names `node` WRITES to `out`: an assignment or update, a `bind:`, or the head
 /// of a `for (p of …)` that declares nothing. A MemberExpression target (`o.x = …`,
 /// `bind:value={o.x}`) is an object mutation, not a scalar-prop rebind, so
-/// `add_pattern_names` ignores it. Mirrors `addWrittenNames` in model.ts.
+/// `add_pattern_names` ignores it.
 fn add_written_names(node: &Value, out: &mut Vec<String>) {
     match type_of(node) {
         // A `VariableDeclaration` loop head is no pattern: its declarators bind, not write.
@@ -212,7 +208,7 @@ fn is_dom_edit(name: &str) -> bool {
 
 /// Whether any code of the component reads an [`is_dom_edit`] member, off any object:
 /// nothing here knows which values are DOM nodes. The `$props()` pattern is left out:
-/// `let { className } = $props()` names a prop. Mirrors `editsDom` in model.ts.
+/// `let { className } = $props()` names a prop.
 pub(crate) fn edits_dom(ast: &Value, props_pattern: Option<&Value>) -> bool {
     let is_edit = |key: &Value, computed: bool| {
         let name = if computed { None } else { key.get("name").and_then(Value::as_str) };
@@ -237,16 +233,20 @@ pub(crate) fn edits_dom(ast: &Value, props_pattern: Option<&Value>) -> bool {
 
 /// Owner-local, provably-constant primitive bindings, keyed by the LOCAL name a
 /// forwarded call-site expression references (docs §13.1 interprocedural
-/// pass-through).  The Rust port of analyze.ts `computeScriptConstEnv`: walks the
-/// module then the instance `<script>`'s TOP-LEVEL declarations in order,
-/// extending the env sequentially so `const a = 1; const b = a + 1;` both resolve.
-/// Every rule is conservative for soundness (see analyze.ts for the full argument):
-/// `$state(<arg>)` / `$state.raw(<arg>)` unwrap to `<arg>` (bare `$state()` is
-/// `undefined`); primitives only; the name is never written (`written`, extended
-/// with module-internal writes the instance/template scan misses) and bound
-/// EXACTLY ONCE in the whole file (so no template binder or nested scope can
-/// shadow it at a scope-blind call site); exported bindings are wrapped in an
-/// `ExportNamedDeclaration`, not a bare `VariableDeclaration`, so they are skipped.
+/// pass-through).  Walks the module then the instance `<script>`'s TOP-LEVEL
+/// declarations in order, extending the env sequentially so `const a = 1; const b = a + 1;`
+/// both resolve.  A binding is admitted only when its identifier denotes one constant at
+/// every call site:
+/// - `$state(<arg>)` / `$state.raw(<arg>)` unwrap to `<arg>` (bare `$state()` is
+///   `undefined`);
+/// - primitives only, so deep mutation through a `$state` proxy cannot be folded away;
+/// - the name is never written (`written`, extended with module-internal writes the
+///   instance/template scan misses);
+/// - the name is bound EXACTLY ONCE in the whole file: call-site evaluation is
+///   scope-blind, so a template binder or nested scope could shadow it there.  The
+///   file-wide shadowed set cannot serve, as it holds every top-level declaration;
+/// - exported bindings, reachable from outside, are skipped: they are wrapped in an
+///   `ExportNamedDeclaration`, not a bare `VariableDeclaration`.
 pub(crate) fn compute_script_const_env(
     ast: &Value,
     props_declaration: &Value,
@@ -304,7 +304,7 @@ pub(crate) fn compute_script_const_env(
 /// Constant value of a declarator initializer for [`compute_script_const_env`],
 /// unwrapping `$state(<arg>)` / `$state.raw(<arg>)` (a bare call is `undefined`).
 /// Any other initializer — including every other rune call — is evaluated verbatim,
-/// so a non-value rune simply falls to `None`. Mirrors `evalDeclaratorValue`.
+/// so a non-value rune simply falls to `None`.
 fn eval_declarator_value(init: &Value, env: &Env) -> Option<Literal> {
     // `const x = $state(0) as T` wraps the rune in a `TSAsExpression`; erase the
     // runtime-transparent assertion so the `$state`/`$state.raw` unwrap below and
@@ -321,8 +321,7 @@ fn eval_declarator_value(init: &Value, env: &Env) -> Option<Literal> {
 
 /// `$state(...)` or `$state.raw(...)` — the two runes whose sole argument is the
 /// plain value a never-written binding evaluates to. Every other rune (`$derived`,
-/// `$props`, `$state.snapshot`, …) is intentionally NOT matched. Mirrors
-/// `isStateRuneCall`.
+/// `$props`, `$state.snapshot`, …) is intentionally NOT matched.
 fn is_state_rune_call(node: &Value) -> bool {
     if type_of(node) != Some("CallExpression") {
         return false;
@@ -344,7 +343,7 @@ fn is_state_rune_call(node: &Value) -> bool {
 /// Increment `counts` for every name a binding introduces in `root` (a `<script>`
 /// Program or the template fragment), by [`add_bound_names`]. A name counted more than
 /// once is bound in more than one place, so it is shadowed at some scope and disqualified
-/// from [`compute_script_const_env`]. Mirrors `countBindingNames`.
+/// from [`compute_script_const_env`].
 fn count_binding_names(root: &Value, counts: &mut HashMap<String, u32>) {
     walk(root, &mut |node| {
         let mut names = Vec::new();
@@ -355,8 +354,7 @@ fn count_binding_names(root: &Value, counts: &mut HashMap<String, u32>) {
     });
 }
 
-/// EXTERNAL names of props DECLARED but never READ (docs §PR7) — mirrors
-/// analyze.ts `computeUnreadDeclaredProps`.  A declared prop is unread when no
+/// EXTERNAL names of props DECLARED but never READ.  A declared prop is unread when no
 /// value-position reference to its LOCAL binding survives anywhere in the instance
 /// script or template (reusing `is_value_use` + the `is_type_only_node` prune, so
 /// TS type positions do not count as reads).  Its own declaration positions in the
@@ -475,8 +473,7 @@ fn scan_reads(
 /// nodes that read it: a store auto-subscription `$name` (script or template), a
 /// component tag `<name/>` / `<name.Member/>`, and an action / transition /
 /// animation directive `use:name` / `transition:` / `in:` / `out:` / `animate:`.
-/// No literal can be substituted at these positions. Mirrors model.ts
-/// `collectImplicitReads`.
+/// No literal can be substituted at these positions.
 pub(crate) fn collect_implicit_reads(ast: &Value) -> HashMap<String, Vec<Span>> {
     let mut reads: HashMap<String, Vec<Span>> = HashMap::new();
     let not_type = |n: &Value| !is_type_only_node(n);
@@ -504,7 +501,8 @@ pub(crate) fn collect_implicit_reads(ast: &Value) -> HashMap<String, Vec<Span>> 
 }
 
 /// Whole-component bail reasons: `<svelte:options accessors|customElement>` makes
-/// props externally settable, so the component is left untouched (analyze.ts §4.1).
+/// props externally settable, so the component is left untouched
+/// (docs/ARCHITECTURE.md §4.1).
 pub(crate) fn component_bail(ast: &Value) -> Vec<String> {
     let mut reasons = Vec::new();
     walk(ast, &mut |node| {
@@ -532,7 +530,7 @@ pub(crate) fn is_local_transition(node: &Value) -> bool {
 /// Does this file hold a local transition, or a tag that names no `.svelte` of the graph
 /// for certain, whose component may hold one unseen? `<svelte:component>` is not counted:
 /// what it renders is normally a component of the graph, counted where it is written, and
-/// one use would keep blocks all over the program. Mirrors model.ts `mayRenderTransition`.
+/// one use would keep blocks all over the program.
 pub(crate) fn may_render_transition(
     ast: &Value,
     imports: &HashMap<String, String>,
@@ -552,7 +550,7 @@ pub(crate) fn may_render_transition(
 }
 
 /// Every imported local name (svelte or not), from the instance script's import
-/// declarations — needed for escape detection. Mirrors `importSources`' locals.
+/// declarations — needed for escape detection.
 pub(crate) fn imported_locals(ast: &Value) -> HashSet<String> {
     let mut set = HashSet::new();
     let body = get(get(ast, "instance"), "content");
@@ -568,21 +566,11 @@ pub(crate) fn imported_locals(ast: &Value) -> HashSet<String> {
     set
 }
 
-/// Build the tag-name -> child-id attribution map from a component's resolved
-/// outgoing edges.  Every edge kind (`default-svelte`, `barrel`, `namespace`) is
-/// attributable: its `local` is the exact tag a call site renders — a bare name
-/// (`Child`) or a dotted member (`ns.Child`) — so all of them feed the value sets.
-pub(crate) fn edge_imports(edges: &[&Value]) -> HashMap<String, String> {
-    let mut imports = HashMap::new();
-    for e in edges {
-        if let (Some(l), Some(t)) = (
-            e.get("local").and_then(Value::as_str),
-            e.get("to").and_then(Value::as_str),
-        ) {
-            imports.insert(l.to_string(), t.to_string());
-        }
-    }
-    imports
+/// Tag name -> child id for the edges out of one component. An edge's `local` is the exact
+/// tag a call site renders, a bare name (`Child`) or a dotted member (`ns.Child`), so all of
+/// them feed the value sets.
+pub(crate) fn edge_imports(edges: &[&Edge]) -> HashMap<String, String> {
+    edges.iter().map(|e| (e.local.clone(), e.to.clone())).collect()
 }
 
 /// Namespace import locals (`import * as ns`).  If `ns` is read as a value the
@@ -625,7 +613,7 @@ pub(crate) fn flag_escape(
     }
 }
 
-/// Imported components LEAKED as a value (escape, analyze.ts §4.1): an import
+/// Imported components LEAKED as a value (escape, docs/ARCHITECTURE.md §4.1): an import
 /// referenced as an ordinary value (e.g. `<svelte:component this={X}>` or
 /// assigned/passed in the instance script) rather than only as a `<X .../>` tag.
 #[cfg(test)]
@@ -670,8 +658,7 @@ pub(crate) fn escaped_components(
 /// Escapes from ONE embedded template expression Value. The engine's fragment walk
 /// gives a top-level expression Identifier a value-position parent (`ExpressionTag`,
 /// attribute value, `{#if}` test, `this={…}`, …), so a delegated expression's ROOT
-/// counts as a value-use; deeper nodes use the real parent. Mirrors typed_scan's
-/// `expression_escapes` (itself corpus-pinned to this Value walk).
+/// counts as a value-use; deeper nodes use the real parent.
 fn expression_escapes(
     expr: &Value,
     imported: &HashSet<String>,
@@ -699,8 +686,8 @@ fn expression_escapes(
 /// IR and runs `expression_escapes` on every embedded expression Value (block/tag
 /// expressions + attribute values), so the escaping Identifiers — which only ever
 /// live in embedded JS — are found through the Value delegation (the fallback
-/// invariant). The instance-script half stays the identical Value walk. Pinned
-/// byte-for-byte to `escaped_components` by the shake corpus.
+/// invariant). The instance-script half stays the identical Value walk. A test in
+/// `ir.rs` checks it against `escaped_components`.
 pub(crate) fn escaped_components_ir(
     ast: &Value,
     root: &crate::ir::Root,

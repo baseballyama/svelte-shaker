@@ -5,7 +5,7 @@
 > *何を / なぜ* なら、本書は *どう移行するか* を扱う。
 >
 > **その後の変更**：dev での shake（§1.2、M2 / M3、`DevShaker`）は廃止した。グラフの取得もファイルのクロールから
-> 予行ビルドに変わった。現在の設計は [`REARCHITECTURE.md`](./REARCHITECTURE.md) を参照。以下は当時の記録として残す。
+> 予行ビルドに変わった。TypeScript エンジンも削除し、エンジンは Rust の 1 つだけになった。現在の設計は [`REARCHITECTURE.md`](./REARCHITECTURE.md) を参照。以下は当時の記録として残す。
 
 ## 1. 動機
 

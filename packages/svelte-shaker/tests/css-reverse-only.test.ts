@@ -2,8 +2,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
-import { svelteShaker } from '../src/index';
-import { fsResolve } from '../src/scan';
+import { svelteShaker, fsResolve } from './engine';
 import { assertCompiles, cleanTmp, renderGraphHtml } from './diff';
 
 // ----------------------------------------------------------------------

@@ -24,7 +24,6 @@ pub(crate) fn attr_value_parts(value: &Value) -> &[Value] {
 /// (the parser turns only the known directive prefixes into typed nodes and leaves
 /// every other prefix on a plain `Attribute`, so the allow-list is already applied
 /// upstream — these are preprocessor markers, not props).
-/// Mirrors `parse.ts::isNonPropAttrName`.
 pub(crate) fn is_non_prop_attr_name(name: &str) -> bool {
     name.starts_with("--") || name.contains(':')
 }
@@ -47,8 +46,7 @@ pub(crate) fn get<'a>(node: &'a Value, key: &str) -> &'a Value {
 /// runtime expression they wrap, recursing so `('a' as const)!` becomes `'a'`.
 /// These type operators erase before any code runs, so the wrapped operand's
 /// value IS the whole expression's; reading through them folds a `lang="ts"` AST
-/// (which carries these nodes) identically to a parser that strips them. Mirrors
-/// `unwrapTsAssertions` in eval.ts.
+/// (which carries these nodes) identically to a parser that strips them.
 pub(crate) fn unwrap_ts_assertions(node: &Value) -> &Value {
     let mut current = node;
     while matches!(
@@ -70,13 +68,13 @@ pub(crate) fn push_unique(out: &mut Vec<String>, name: &str) {
     }
 }
 
-/// Visit every object node in `root` (depth-first), calling `f` on each. The
-/// analog of a zimmerframe walk whose visitor descends unconditionally.
+/// Visit every object node in `root` (depth-first), calling `f` on each,
+/// descending unconditionally.
 ///
 /// KEY-ORDER INVARIANT: an object's fields are visited in `serde_json::Map`
 /// iteration order — alphabetical (the default `BTreeMap`) in a plain host build,
-/// insertion order when a caller enables the `preserve_order` feature (the native
-/// scanner does). That order is NOT source order, so this walk must never be used by
+/// insertion order when a caller enables the `preserve_order` feature (`engine-scan-native`
+/// does). That order is NOT source order, so this walk must never be used by
 /// a pass that assumes template source order. It is sound for the passes that do use
 /// it because every order-sensitive result they produce is either dedup+sorted (the
 /// binder / escape name sets) or applied as disjoint spans (the fold edits), so the
@@ -105,8 +103,7 @@ pub(crate) fn walk<'a>(root: &'a Value, f: &mut impl FnMut(&'a Value)) {
 
 /// Add every identifier bound by a (possibly destructuring) pattern — bare
 /// identifiers, object/array destructuring, defaults and rest. Svelte parses the
-/// pattern of `let:item={{ a }}` as an EXPRESSION, hence those node types. Mirrors
-/// `addPatternNames` in model.ts.
+/// pattern of `let:item={{ a }}` as an EXPRESSION, hence those node types.
 pub(crate) fn add_pattern_names(pat: &Value, out: &mut Vec<String>) {
     // A non-null-asserted assignment target keeps its `TSNonNullExpression` wrapper
     // in every position but a bare `x = …` LHS — `x! += 1`, `[x!] = a`, `({k: x!} =
@@ -150,11 +147,10 @@ pub(crate) fn sorted(mut v: Vec<String>) -> Vec<String> {
 }
 
 /// Visit every object node depth-first WITH its nearest object parent (arrays are
-/// transparent — an element's parent is the object owning the array), mirroring
-/// zimmerframe's `state.parent`. `descend` decides whether to enter an object
-/// node: when it returns `false` the node is neither visited nor recursed into —
-/// used to skip TS type-only subtrees in escape detection (see
-/// `is_type_only_node`). Pass `&|_| true` for an unconditional walk.
+/// transparent — an element's parent is the object owning the array). `descend`
+/// decides whether to enter an object node: when it returns `false` the node is
+/// neither visited nor recursed into — used to skip TS type-only subtrees in escape
+/// detection (see `is_type_only_node`). Pass `&|_| true` for an unconditional walk.
 pub(crate) fn walk_parented_pruned<'a, D: Fn(&Value) -> bool, F: FnMut(&Value, Option<&Value>)>(
     node: &'a Value,
     parent: Option<&'a Value>,
@@ -189,7 +185,6 @@ pub(crate) fn walk_parented_pruned<'a, D: Fn(&Value) -> bool, F: FnMut(&Value, O
 /// `TSAsExpression` / `TSSatisfiesExpression` / `TSNonNullExpression` /
 /// `TSInstantiationExpression` are NOT pruned (they wrap a real runtime
 /// expression; their own type child is itself a `TSType*` node this prunes).
-/// Mirrors analyze.ts `isTypeOnlyNode`.
 pub(crate) fn is_type_only_node(node: &Value) -> bool {
     match type_of(node) {
         Some(t) => t.starts_with("TSType") || t == "TSInterfaceDeclaration",
@@ -230,7 +225,7 @@ pub(crate) fn bool_field(node: &Value, key: &str) -> bool {
 }
 
 /// Two AST nodes are the same node iff their source spans coincide — a reliable
-/// identity proxy (no two nodes share a `start`), used in place of the JS `===`.
+/// identity proxy (no two nodes share a `start`).
 pub(crate) fn same_node(a: &Value, b: &Value) -> bool {
     a.get("start").is_some() && a.get("start") == b.get("start") && a.get("end") == b.get("end")
 }
@@ -245,7 +240,7 @@ fn is_import_specifier_position(parent: &Value) -> bool {
 /// Is this Identifier a runtime *value* read (so a component name here escapes)?
 /// Property keys, member names, import specifier slots and the exported name of an
 /// export specifier are not; `export { X }` does read `X`, for whoever holds the
-/// instance. Mirrors `isValueUse` in model.ts.
+/// instance.
 pub(crate) fn is_value_use(node: &Value, parent: Option<&Value>) -> bool {
     let p = match parent {
         Some(p) => p,
@@ -270,7 +265,7 @@ pub(crate) fn is_value_use(node: &Value, parent: Option<&Value>) -> bool {
     !is_import_specifier_position(p)
 }
 
-/// `isNonReference`: an Identifier that names a member, a label, a keyword or an
+/// An Identifier that names a member, a label, a keyword or an
 /// import/export slot — not a value read, so a literal must NOT be substituted there.
 pub(crate) fn is_non_reference(node: &Value, parent: Option<&Value>) -> bool {
     let p = match parent {

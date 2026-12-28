@@ -4,8 +4,7 @@
  * because a missed use is a missed consumer and a spurious one only costs a fold.
  */
 import { NAMESPACE, type ImportBinding, type JsFacts, type SvelteFacts } from './graph.js';
-import { isTypeOnlyNode, isValueUse } from './model.js';
-import type { AnyNode, Root } from './parse.js';
+import { visit, type AnyNode, type Root } from './parse.js';
 
 const LITERAL_IMPORT_TYPES = new Set(['Literal', 'StringLiteral']);
 
@@ -108,6 +107,21 @@ export function extractSvelteFacts(ast: Root): SvelteFacts {
   return facts;
 }
 
+/** Every specifier `facts` mention, those that need a resolution. */
+export function svelteSources(facts: SvelteFacts | null): string[] {
+  return facts ? [...facts.imports.map((i) => i.source), ...facts.untrackedSources] : [];
+}
+
+export function jsSources(facts: JsFacts | null): string[] {
+  if (!facts) return [];
+  return [
+    ...facts.imports.map((i) => i.source),
+    ...facts.reExports.map((r) => r.source),
+    ...facts.starExports,
+    ...facts.dynamicImports,
+  ];
+}
+
 /** `<svelte:options customElement>` / `accessors` publish the props to outside code. */
 function exposesProps(options: unknown): boolean {
   if (typeof options !== 'object' || options === null) return false;
@@ -117,7 +131,9 @@ function exposesProps(options: unknown): boolean {
 
 function bindingsOf(stmt: AnyNode): ImportBinding[] {
   const source = sourceOf(stmt)!;
-  return (stmt.specifiers ?? []).map((spec) => ({
+  if (stmt.importKind === 'type') return [];
+  const specifiers = (stmt.specifiers ?? []).filter((spec) => spec.importKind !== 'type');
+  return specifiers.map((spec) => ({
     source,
     local: spec.local!.name!,
     imported:
@@ -143,12 +159,11 @@ function nameOf(node: unknown): string | undefined {
 
 /** Every name a `export <declaration>` introduces, destructuring included. */
 function declaredNames(declaration: AnyNode): string[] {
-  const id = declaration['id'] as AnyNode | undefined;
-  if (id?.name) return [id.name];
+  if (declaration.id?.name) return [declaration.id.name];
   const names: string[] = [];
   for (const declarator of declaration.declarations ?? []) {
     // Over-collecting (a default value's identifiers) only shadows more names.
-    visit(declarator['id'] as AnyNode, null, (node) => {
+    visit(declarator.id!, null, (node) => {
       if (node.type === 'Identifier' && node.name) names.push(node.name);
     });
   }
@@ -166,19 +181,17 @@ function isSpecifier(parent: AnyNode | null): boolean {
   return parent !== null && /^(?:Import|Export)\w*Specifier$/.test(parent.type);
 }
 
-/** Pre-order walk over every AST node, skipping erased type-only subtrees. */
-function visit(
-  node: AnyNode,
-  parent: AnyNode | null,
-  enter: (node: AnyNode, parent: AnyNode | null) => void,
-): void {
-  if (isTypeOnlyNode(node)) return;
-  enter(node, parent);
-  for (const value of Object.values(node)) {
-    for (const child of Array.isArray(value) ? value : [value]) {
-      if (typeof child === 'object' && child !== null && typeof child.type === 'string') {
-        visit(child as AnyNode, node, enter);
-      }
-    }
+/**
+ * Whether an identifier reads the binding it names.  Property keys, member names, import
+ * specifiers and the exported name of an export specifier do not; everything else counts,
+ * `export { X }` included, which hands `X` to whoever holds the instance.
+ */
+function isValueUse(node: AnyNode, parent: AnyNode | null): boolean {
+  if (!parent) return false;
+  if (parent.type === 'MemberExpression' && parent.property === node) return !!parent.computed;
+  if (parent.type === 'Property' && parent.key === node) {
+    return !!parent.computed || parent.shorthand === true;
   }
+  if (parent.type === 'ExportSpecifier') return parent.local === node;
+  return !isSpecifier(parent);
 }

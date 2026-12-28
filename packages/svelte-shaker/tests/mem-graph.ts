@@ -1,4 +1,4 @@
-import type { ReadFile, Resolve } from '../src/index';
+import { type ReadFile, type Resolve } from './engine';
 
 /** Minimal in-memory module graph (POSIX-style absolute ids). */
 export function memGraph(files: Record<string, string>): { resolve: Resolve; readFile: ReadFile } {

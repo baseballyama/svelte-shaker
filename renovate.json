@@ -43,7 +43,6 @@
       "enabled": false
     }
   ],
-  "ignoreDeps": ["@rsvelte/compiler"],
   "ignorePaths": ["vendor/**"],
   "lockFileMaintenance": {
     "enabled": true,

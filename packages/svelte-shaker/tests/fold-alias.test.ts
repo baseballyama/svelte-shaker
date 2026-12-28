@@ -1,9 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { svelteShaker } from '../src/index';
-import { fsResolve } from '../src/scan';
-import { analyze } from '../src/analyze';
+import { svelteShaker, fsResolve, analyze } from './engine';
 import { assertCompiles, cleanTmp, renderHtml } from './diff';
 import { memGraph } from './mem-graph';
 

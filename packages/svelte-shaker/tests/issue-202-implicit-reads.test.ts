@@ -1,7 +1,5 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { svelteShaker } from '../src/index';
-import { analyze, plansEqual, refinePlans } from '../src/analyze';
-import { monomorphize } from '../src/mono';
+import { svelteShaker, analyze, shakeApp } from './engine';
 import { assertCompiles, cleanTmp, renderGraphHtml } from './diff';
 import { memGraph } from './mem-graph';
 
@@ -203,8 +201,7 @@ describe('issue #202: props read implicitly are kept', () => {
       '/B.svelte': `<script>import A from './A.svelte'; let { act, flag } = $props();</script>{#if flag}<div use:act>x</div>{/if}{#if act === 5}<A x={2} />{/if}<i>B</i>`,
     };
     const { resolve, readFile } = memGraph(files);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
-    expect(plansEqual(plans, refinePlans(models, plans))).toBe(true);
+    const { plans } = await analyze('/App.svelte', resolve, readFile);
     expect(plans.get('/B.svelte')!.narrow.get('act')).toEqual([undefined]);
     expect(plans.get('/A.svelte')!.constFold.get('x')).toBe(1);
     const out = await shakeSound(files);
@@ -228,7 +225,7 @@ describe('issue #202: props read implicitly are kept', () => {
     // The base deletes `{#if s}{$s}{/if}` (s never passed) inside the live
     // `{#if a === 0}` arm.  A variant freezing `a = 0` re-emits that arm verbatim,
     // which would leave `{$s}` behind with `s` dropped — so the child is ineligible.
-    // The size measure prices every variant at 0 so only that guard can decline.
+    // `minSavings` lets every copy pay off, so only that guard can decline.
     const files = {
       '/App.svelte': `<script>\n  ${IMPORT_CHILD}\n</script>\n<Child a={0} /><Child a={1} />\n`,
       '/Child.svelte':
@@ -236,17 +233,9 @@ describe('issue #202: props read implicitly are kept', () => {
         `{#if a === 0}<i>zero</i>{#if s}{$s}{/if}{/if}<b>{a}</b>\n`,
     };
     const { resolve, readFile } = memGraph(files);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
+    const { plans } = await analyze('/App.svelte', resolve, readFile);
     expect(plans.get('/Child.svelte')!.constFold.has('s')).toBe(true);
-    const sizeVariantsFree = (id: string, source: string): number =>
-      id.includes('::v') ? 0 : source.length;
-    const res = monomorphize(
-      models,
-      plans,
-      { enabled: true, maxVariants: 8, minSavings: 0 },
-      '/App.svelte',
-      sizeVariantsFree,
-    );
-    expect(res.variants.size).toBe(0);
+    const { variants } = await shakeApp('/App.svelte', resolve, readFile, { minSavings: -1e6 });
+    expect(variants).toEqual({});
   });
 });

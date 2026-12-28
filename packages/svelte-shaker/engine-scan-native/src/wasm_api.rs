@@ -46,13 +46,6 @@ pub extern "C" fn output_len() -> usize {
 /// # Safety
 /// See [`call`].
 #[no_mangle]
-pub unsafe extern "C" fn link_graph(ptr: *mut u8, len: usize) -> bool {
-    call(ptr, len, crate::link_graph)
-}
-
-/// # Safety
-/// See [`call`].
-#[no_mangle]
 pub unsafe extern "C" fn graph_regressions(ptr: *mut u8, len: usize) -> bool {
     call(ptr, len, crate::graph_regressions)
 }
@@ -60,12 +53,12 @@ pub unsafe extern "C" fn graph_regressions(ptr: *mut u8, len: usize) -> bool {
 /// # Safety
 /// See [`call`].
 #[no_mangle]
-pub unsafe extern "C" fn session_parse(ptr: *mut u8, len: usize) -> bool {
+pub unsafe extern "C" fn session_load(ptr: *mut u8, len: usize) -> bool {
     call(ptr, len, |input| {
         let mut session = ShakeSession::new()?;
-        let parsed = session.parse(input)?;
+        let loaded = session.load(input)?;
         SESSION.set(Some(session));
-        Ok(parsed)
+        Ok(loaded)
     })
 }
 
@@ -73,7 +66,16 @@ pub unsafe extern "C" fn session_parse(ptr: *mut u8, len: usize) -> bool {
 /// See [`call`].
 #[no_mangle]
 pub unsafe extern "C" fn session_shake(ptr: *mut u8, len: usize) -> bool {
-    call(ptr, len, |config| {
-        SESSION.with_borrow(|session| session.as_ref().ok_or("nothing was parsed")?.shake(config))
-    })
+    call(ptr, len, |options| with_session(|session| session.shake(options)))
+}
+
+/// # Safety
+/// See [`call`].
+#[no_mangle]
+pub unsafe extern "C" fn session_explain(ptr: *mut u8, len: usize) -> bool {
+    call(ptr, len, |_| with_session(ShakeSession::explain))
+}
+
+fn with_session(run: impl FnOnce(&ShakeSession) -> Result<String, String>) -> Result<String, String> {
+    SESSION.with_borrow(|session| run(session.as_ref().ok_or("nothing was loaded")?))
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { svelteShaker, type ReadFile, type Resolve } from '../src/index';
+import { svelteShaker, type ReadFile, type Resolve } from './engine';
 
 // ----------------------------------------------------------------------
 // A component named in a TS TYPE position — `ComponentProps<typeof Child>`,

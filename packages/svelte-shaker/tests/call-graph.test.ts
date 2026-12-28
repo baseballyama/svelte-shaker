@@ -1,7 +1,5 @@
 import type { Plugin } from 'vite';
 import { describe, it } from 'vitest';
-import { tryLoadNativeEngine } from '../src/native-engine';
-import type { ShakerOptions } from '../src/vite';
 import { buildApp, withApp, type AppOptions, type Files } from './vite-app';
 
 // Ways an app can use a component that reading `.svelte` files off disk does not show.
@@ -358,10 +356,6 @@ const CASES: Record<string, Case> = {
   },
 };
 
-const ENGINES: NonNullable<ShakerOptions['engine']>[] = tryLoadNativeEngine()
-  ? ['js', 'rust']
-  : ['js'];
-
 describe('a component is shaken against every use the build contains', () => {
   for (const [name, { widget, files, allPublic = false, ...options }] of Object.entries(CASES)) {
     it.concurrent(`${widget}: ${name}`, async ({ expect }) => {
@@ -371,13 +365,11 @@ describe('a component is shaken against every use the build contains', () => {
         expect(control.client).toContain('PROBE-DEAD');
         expect(control.client).toContain('WIDGET-ON');
 
-        for (const engine of ENGINES) {
-          const shaken = await buildApp(root, { ...options, shake: { engine } });
-          expect(shaken.warnings, engine).toEqual(control.warnings);
-          expect(shaken.html, engine).toBe(control.html);
-          expect(shaken.client.includes('WIDGET-ON'), engine).toBe(widget === 'keep');
-          expect(shaken.client.includes('PROBE-DEAD'), engine).toBe(allPublic);
-        }
+        const shaken = await buildApp(root, options);
+        expect(shaken.warnings).toEqual(control.warnings);
+        expect(shaken.html).toBe(control.html);
+        expect(shaken.client.includes('WIDGET-ON')).toBe(widget === 'keep');
+        expect(shaken.client.includes('PROBE-DEAD')).toBe(allPublic);
       });
     });
   }

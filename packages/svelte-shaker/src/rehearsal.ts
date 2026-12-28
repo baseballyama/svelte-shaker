@@ -22,11 +22,16 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { InlineConfig, ResolvedConfig } from 'vite';
+import { graphFile, saveGraph } from './graph-file.js';
 import type { CapturedEnvironment, CapturedGraph } from './graph.js';
 
 /** Set in the child process to the file its graph goes to; its presence is what puts a
  * plugin instance in capture mode there. */
 export const CAPTURE_FILE_ENV = 'SVELTE_SHAKER_CAPTURE_FILE';
+
+export const PLUGIN_NAME = 'vite-plugin-svelte-shaker';
+export const KIT_COMPILE_PLUGIN = 'vite-plugin-sveltekit-compile';
+const KIT_SETUP_PLUGIN = 'vite-plugin-sveltekit-setup';
 
 /** How much of a failed child's output to repeat in the warning. */
 const MAX_REPORTED_OUTPUT = 2_000;
@@ -77,6 +82,40 @@ function resolveVite(root: string): string {
   return pathToFileURL(resolve('vite', { paths: [root, process.cwd()] })).href;
 }
 
+export function isKit(config: ResolvedConfig): boolean {
+  return config.plugins.some((p) => p.name === KIT_COMPILE_PLUGIN);
+}
+
+/** Why the captured graph is not the whole app, or `null` when it is.  Server HTML is
+ * hydrated by a client that must have made the same folds, so both sides have to be in
+ * the one graph the decision is made on. */
+export function incompleteness(environments: CapturedEnvironment[], kit: boolean): string | null {
+  // SvelteKit always builds both; a missing client means no page ships JavaScript.
+  if (kit) return null;
+  const has = (consumer: string): boolean => environments.some((e) => e.consumer === consumer);
+  const alone = has('client') ? 'client' : 'server';
+  if (alone === 'client' && (has('server') || !environments.some((e) => e.hydrates))) return null;
+  return (
+    `this command builds only the ${alone} side of an app whose server HTML may be ` +
+    `hydrated, and shaking one side alone would break hydration. Build both together ` +
+    `with \`vite build --app\``
+  );
+}
+
+/**
+ * Where SvelteKit puts the modules it generates.  It writes them while it loads the
+ * config, with the app version inside, and that defaults to the current time: a
+ * rehearsal leaves its own version behind, and pages would then name another version
+ * than their scripts and never hydrate.
+ */
+function kitGeneratedDir(config: ResolvedConfig): string {
+  const { options } = config.plugins.find((p) => p.name === KIT_SETUP_PLUGIN)!.api as {
+    // SvelteKit 2 nests its own options under `kit`; SvelteKit 3 does not.
+    options: { kit?: { outDir: string }; outDir: string };
+  };
+  return join((options.kit ?? options).outDir, 'generated');
+}
+
 export async function rehearseInChild(
   config: ResolvedConfig,
   inlineConfig: string,
@@ -94,6 +133,7 @@ export async function rehearseInChild(
     target.app ? target : { ...target, multi: config.builder !== undefined },
     process.argv[1],
   ]);
+  const restore = isKit(config) ? keepFiles(kitGeneratedDir(config)) : undefined;
   // A real file, not `--eval`: a framework forks helpers that inherit our exec flags.
   writeFileSync(
     script,
@@ -119,6 +159,7 @@ export async function rehearseInChild(
     return JSON.parse(readFileSync(output, 'utf-8')) as CapturedGraph;
   } finally {
     rmSync(dir, { recursive: true, force: true });
+    restore?.();
   }
 }
 
@@ -126,7 +167,7 @@ export async function rehearseInChild(
  * Remember the files under `dir`; the returned function puts them back.  For files the
  * real build has already written and a rehearsal in another process writes again.
  */
-export function keepFiles(dir: string): () => void {
+function keepFiles(dir: string): () => void {
   const kept = readdirSync(dir, { recursive: true, withFileTypes: true })
     .filter((entry) => entry.isFile())
     .map((entry) => join(entry.parentPath, entry.name))
@@ -137,6 +178,28 @@ export function keepFiles(dir: string): () => void {
       writeFileSync(path, content);
     }
   };
+}
+
+/** Rehearse the build of an app only to save its graph; returns where it went. */
+export async function captureApp(options: {
+  root?: string | undefined;
+  configFile?: string | undefined;
+  mode?: string | undefined;
+}): Promise<string> {
+  const inlineConfig = JSON.stringify(options);
+  const { resolveConfig } = (await import(
+    resolveVite(options.root ?? process.cwd())
+  )) as typeof import('vite');
+  const config = await resolveConfig(JSON.parse(inlineConfig) as InlineConfig, 'build');
+  if (!config.plugins.some((p) => p.name === PLUGIN_NAME)) {
+    throw new Error('Add shaker() from "svelte-shaker/vite" to the plugins of the Vite config.');
+  }
+  const startedAt = Date.now();
+  const { environments } = await rehearseInChild(config, inlineConfig, { app: true });
+  const refusal = incompleteness(environments, isKit(config));
+  if (refusal !== null) throw new Error(`The graph would be incomplete: ${refusal}.`);
+  saveGraph(config.cacheDir, environments, startedAt);
+  return graphFile(config.cacheDir);
 }
 
 /** Child side: what to do if the build runs to its end without calling `finishCapture`. */

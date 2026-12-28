@@ -1,8 +1,5 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { svelteShaker } from '../src/index';
-import { analyze } from '../src/analyze';
-import { shakeWithRevertCascade } from '../src/revert-cascade';
-import { transformAll } from '../src/transform';
+import { svelteShaker, analyze, shakeWithFault } from './engine';
 import { assertCompiles, cleanTmp, renderGraphHtml } from './diff';
 import { memGraph } from './mem-graph';
 
@@ -240,17 +237,11 @@ describe('revert cascade recomputes pass-through folds', () => {
         `<p>v:{v}</p><p>rest:{Object.keys(rest).join(',')}</p>\n`,
     };
     const { resolve, readFile } = memGraph(files);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
+    const { plans } = await analyze('/App.svelte', resolve, readFile);
     // Without a fault, the pass-through folds Child.v (and would drop it).
     expect(plans.get('/Child.svelte')!.constFold.get('v')).toBe('primary');
 
-    let pass = 0;
-    const out = shakeWithRevertCascade(models, plans, (p) => {
-      const result = transformAll(models, p);
-      // Fault-inject: Mid's first (folded) output is unparseable, forcing a revert.
-      if (pass++ === 0) result['/Mid.svelte'] = '<script>\n  let x = ;\n</script>\n';
-      return result;
-    });
+    const out = await shakeWithFault(files, '/Mid.svelte', 1, resolve);
 
     // Mid reverted to its original; because the fixpoint was RECOMPUTED (not just
     // patched), Child un-folded too and keeps `v` declared, so the forwarded `v`

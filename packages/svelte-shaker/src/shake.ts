@@ -1,66 +1,111 @@
-import type { ComponentId, ComponentPlan } from './ir.js';
-import type { FileModel } from './model.js';
-import {
-  monomorphize,
-  type MonomorphizeOptions,
-  type MonomorphizeResult,
-  type OwnSize,
-} from './mono.js';
-import { transformAllWithMono } from './mono-rewrite.js';
-import { shakeWithRevertCascade } from './revert-cascade.js';
-import { transformAll } from './transform.js';
+/** The bundler-independent API, on whatever engine an entry point loads. */
+import { shakeGraph, type EngineBinding, type Variant } from './engine.js';
+import { extractJsFacts, extractSvelteFacts, jsSources, svelteSources } from './facts.js';
+import type { JsModule, ModuleGraph, ModuleId, SvelteModule } from './graph.js';
+import { monoOptions, type MonomorphizeOptions } from './options.js';
+import { parseModuleProgram, parseSvelte } from './parse.js';
 
-/** The full output of a shake including monomorphization specialization. */
-export interface ShakeResult {
+/** One module of the app. */
+export interface SourceModule {
+  /** Any string that identifies the module; the other modules refer to it by this. */
+  id: ModuleId;
+  /** `'svelte'` for a component, `'js'` for a JavaScript or TypeScript module. */
+  kind: 'svelte' | 'js';
+  /** For a component: the source as the Svelte compiler would get it, preprocessed. */
+  code: string;
   /**
-   * Whole-program output: shaken source per `.svelte` file.  With monomorphization OFF this is
-   * byte-for-byte identical to {@link svelteShaker}; with monomorphization ON, owner files
-   * whose call sites were specialized have those sites rewritten to import a
-   * variant via `variantSpecifier(variantId)`.
+   * What each import specifier in `code` resolves to, dynamic imports included: the id of a
+   * module of the graph, or `null` for one that cannot lead to a component, such as a
+   * package or a stylesheet.  Every specifier needs an entry.
    */
-  files: Record<ComponentId, string>;
-  /** monomorphization specialized variants + call-site bindings (empty when monomorphization is off). */
-  mono: MonomorphizeResult;
+  imports: Record<string, ModuleId | null>;
+  /** Whether something outside the graph uses the module: the app's entry points. */
+  entry?: boolean;
 }
 
-/** Build the module specifier a rewritten call site imports a variant from. */
-export type VariantSpecifier = (variantId: string) => string;
+/** Every module of the app a component can be reached from, and every component. */
+export interface SourceGraph {
+  modules: SourceModule[];
+}
 
-/** Emit an analyzed program: the shared back half of every JS-engine entry point. */
-export function shakeAnalyzed(
-  models: Map<ComponentId, FileModel>,
-  plans: Map<ComponentId, ComponentPlan>,
-  entries: ComponentId | ComponentId[],
-  mono: MonomorphizeOptions,
-  variantSpecifier: VariantSpecifier,
-  ownSize?: OwnSize,
-): ShakeResult {
-  // The cascade may re-run the transform with force-bailed plans, so recompute
-  // monomorphization inside it: a bailed component must not be specialized either.
-  // `lastResult` captures the mono result of the final (converged or no-op) pass.
-  // On the no-op fallback the emitted owner files are the untouched originals —
-  // they import no variant — so any variants `lastResult` still lists are simply
-  // never requested.
-  let lastResult!: MonomorphizeResult;
-  const files = shakeWithRevertCascade(models, plans, (p) => {
-    // Thread the shake entries through so the net-win gate can compute module
-    // reachability from them (docs §3 monomorphization, §13.2).
-    lastResult = monomorphize(models, p, mono, entries, ownSize);
-    // With no bindings the wired pass and the base pass are identical, so reuse
-    // the plain transform to keep the default path byte-for-byte unchanged.
-    return lastResult.bindings.length === 0
-      ? transformAll(models, p)
-      : transformAllWithMono(
-          models,
-          p,
-          lastResult.bindings.map((b) => ({
-            owner: b.owner,
-            node: b.node,
-            variantId: b.variantId,
-            foldedProps: b.foldedProps,
-          })),
-          variantSpecifier,
-        );
-  });
-  return { files, mono: lastResult };
+export interface ShakeOptions {
+  /** Components whose props are left as written, by id. */
+  preserve?: ModuleId[];
+  /**
+   * Whether to make specialized copies of components where that makes the app smaller.
+   * Default `false`, because the caller then has to serve {@link ShakeResult.variants}.
+   */
+  monomorphize?: boolean | Partial<MonomorphizeOptions>;
+}
+
+export interface ShakeResult {
+  /** The source to compile for every component of the graph, by id. */
+  files: Record<ModuleId, string>;
+  /** The specialized copies the components in `files` import by their `specifier`. */
+  variants: Variant[];
+  /** Why the props of a component were left as written, for those where they were. */
+  kept: Record<ModuleId, string[]>;
+}
+
+export type Shake = (graph: SourceGraph, options?: ShakeOptions) => Promise<ShakeResult>;
+
+export function createShake(loadEngine: () => EngineBinding | Promise<EngineBinding>): Shake {
+  return async (graph, { preserve = [], monomorphize = false } = {}) => {
+    const input = readGraph(graph);
+    const mono = monoOptions(monomorphize);
+    const { changed, variants, bailed } = shakeGraph(await loadEngine(), input, preserve, mono);
+    const components = graph.modules.filter((m) => m.kind === 'svelte');
+    return {
+      files: Object.fromEntries(components.map((m) => [m.id, changed.get(m.id) ?? m.code])),
+      variants,
+      kept: bailed,
+    };
+  };
+}
+
+/**
+ * Work out what every module does with its imports.
+ *
+ * The shake is only sound on a graph that is complete: a consumer it is not told about may
+ * need what it removes.  So a gap is an error, not something to assume the best about.
+ */
+export function readGraph({ modules }: SourceGraph): ModuleGraph {
+  const ids = new Set(modules.map((m) => m.id));
+  if (ids.size !== modules.length) throw new Error('svelte-shaker: two modules have the same id');
+  return { environments: [{ modules: modules.map((module) => readModule(module, ids)) }] };
+}
+
+function readModule(module: SourceModule, ids: ReadonlySet<ModuleId>): JsModule | SvelteModule {
+  const { id, kind, code, entry = false } = module;
+  const resolved: Record<string, ModuleId> = {};
+  for (const [specifier, target] of Object.entries(module.imports)) {
+    if (target === null) continue;
+    if (!ids.has(target)) {
+      throw new Error(
+        `svelte-shaker: ${id} imports ${target}, which is not in the graph. Add it, or map ` +
+          `"${specifier}" to null if no component can be reached through it.`,
+      );
+    }
+    resolved[specifier] = target;
+  }
+  const base = { id, entry, live: true, imports: [...new Set(Object.values(resolved))], resolved };
+  if (kind === 'js') {
+    const program = parseModuleProgram(code, id);
+    const facts = program && extractJsFacts(program);
+    requireResolutions(module, jsSources(facts));
+    return { ...base, kind, facts };
+  }
+  const facts = extractSvelteFacts(parseSvelte(code, id));
+  requireResolutions(module, svelteSources(facts));
+  return { ...base, kind, code, facts };
+}
+
+function requireResolutions({ id, imports }: SourceModule, specifiers: string[]): void {
+  for (const specifier of specifiers) {
+    if (Object.hasOwn(imports, specifier)) continue;
+    throw new Error(
+      `svelte-shaker: "imports" of ${id} has no entry for "${specifier}". Give the id it ` +
+        `resolves to, or null if no component can be reached through it.`,
+    );
+  }
 }

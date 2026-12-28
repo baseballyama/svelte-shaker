@@ -4,22 +4,9 @@
  * are `engine-scan-native/src/wasm_api.rs`.
  */
 
-/** What the native addon and the WebAssembly module both offer. */
-export interface EngineBinding {
-  ShakeSession: new () => EngineSession;
-  linkGraph: (inputJson: string) => string;
-  graphRegressions: (inputJson: string) => string;
-}
+import type { EngineBinding } from './engine.js';
 
-/** A long-lived session.  `parse` retains the ASTs, `shake` turns them into edits.  The
- * net-win gate of the monomorphization sizes modules inside the engine, so neither calls
- * back into a JS compiler. */
-export interface EngineSession {
-  parse: (inputJson: string) => string;
-  shake: (configJson: string) => string;
-}
-
-type Operation = 'link_graph' | 'graph_regressions' | 'session_parse' | 'session_shake';
+type Operation = 'graph_regressions' | 'session_load' | 'session_shake' | 'session_explain';
 
 type EngineExports = Record<Operation, (ptr: number, length: number) => number> & {
   memory: WebAssembly.Memory;
@@ -38,15 +25,18 @@ export function createWasmEngine(module: WebAssembly.Module): EngineBinding {
     ShakeSession: class {
       readonly #call = start();
 
-      parse(inputJson: string): string {
-        return this.#call('session_parse', inputJson);
+      load(inputJson: string): string {
+        return this.#call('session_load', inputJson);
       }
 
-      shake(configJson: string): string {
-        return this.#call('session_shake', configJson);
+      shake(optionsJson: string): string {
+        return this.#call('session_shake', optionsJson);
+      }
+
+      explain(): string {
+        return this.#call('session_explain', '');
       }
     },
-    linkGraph: (inputJson) => start()('link_graph', inputJson),
     graphRegressions: (inputJson) => start()('graph_regressions', inputJson),
   };
 }

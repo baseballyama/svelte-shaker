@@ -350,14 +350,14 @@ export default {
     'client.ts': `import { mount } from 'svelte';\nimport App from './App.svelte';\nmount(App, { target: document.body });\n`,
   };
 
-  it('shakes, and leaves nothing behind', async ({ expect }) => {
+  it('shakes, and leaves only the graph for the linter behind', async ({ expect }) => {
     await withApp({ ...MOUNT, 'vite.config.ts': config() }, async (root) => {
       const cacheDir = join(root, 'cache');
       await (await createBuilder({ root, cacheDir }, null)).buildApp();
       expect(readFileSync(join(root, 'dist/entry.js'), 'utf-8')).not.toContain('WIDGET-ON');
       const pids = new Set(readFileSync(join(root, 'pids.txt'), 'utf-8').trim().split('\n'));
       expect(pids.size).toBe(2);
-      expect(readdirSync(join(cacheDir, 'svelte-shaker'))).toEqual([]);
+      expect(readdirSync(join(cacheDir, 'svelte-shaker'))).toEqual(['graph.json']);
     });
   });
 
@@ -433,25 +433,23 @@ describe.concurrent('monomorphized variants', () => {
     load: (id) => (id === 'virtual-child.svelte' ? CORRELATED['ui/Child.svelte'] : null),
   });
 
-  for (const engine of ['js', 'auto'] as const) {
-    for (const [kind, plugins] of [
-      ['a file', undefined],
-      ['a virtual module', () => [virtualChild()]],
-    ] as const) {
-      it(`of ${kind} keep their styles and imports (${engine})`, async ({ expect }) => {
-        await withApp(CORRELATED, async (root) => {
-          const control = await buildApp(root, { plugins, shake: false });
-          const shaken = await buildApp(root, { plugins, shake: { engine } });
-          // A variant has a scoping class of its own; only the generated name differs.
-          const unscoped = (html: string): string => html.replace(/svelte-\w+/g, 'svelte-x');
-          expect(unscoped(shaken.html)).toBe(unscoped(control.html));
-          expect(control.client).toContain('HEAVY');
-          expect(shaken.client).not.toContain('HEAVY');
-          expect(shaken.client).toContain('LEAF');
-          expect(shaken.css).toMatch(/\.box\.svelte-\w+/);
-        });
+  for (const [kind, plugins] of [
+    ['a file', undefined],
+    ['a virtual module', () => [virtualChild()]],
+  ] as const) {
+    it(`of ${kind} keep their styles and imports`, async ({ expect }) => {
+      await withApp(CORRELATED, async (root) => {
+        const control = await buildApp(root, { plugins, shake: false });
+        const shaken = await buildApp(root, { plugins });
+        // A variant has a scoping class of its own; only the generated name differs.
+        const unscoped = (html: string): string => html.replace(/svelte-\w+/g, 'svelte-x');
+        expect(unscoped(shaken.html)).toBe(unscoped(control.html));
+        expect(control.client).toContain('HEAVY');
+        expect(shaken.client).not.toContain('HEAVY');
+        expect(shaken.client).toContain('LEAF');
+        expect(shaken.css).toMatch(/\.box\.svelte-\w+/);
       });
-    }
+    });
   }
 
   it('do not override one another, and pass for components with other plugins', async ({

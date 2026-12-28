@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { svelteShaker } from '../src/index';
-import { analyze } from '../src/analyze';
+import { svelteShaker, analyze } from './engine';
 import { assertCompiles, cleanTmp, renderGraphHtml } from './diff';
 import { memGraph } from './mem-graph';
 
@@ -11,7 +10,7 @@ afterAll(() => cleanTmp());
 //
 // A call-site expression that references an OWNER-local binding provably equal to
 // a primitive constant — `const x = 0`, an unmutated `let x = $state(0)` — is
-// resolved against the owner's `scriptConstEnv` and feeds the child's value set,
+// resolved to that constant and feeds the child's value set,
 // exactly as a call-site literal does.  This drives BOTH constant folding (a
 // singleton set) and value-set narrowing (a set built from several sites).
 //
@@ -63,8 +62,7 @@ describe('owner-local constant folding at call sites (docs §13.1)', () => {
         `<script>\n  let { count = 5 } = $props();\n</script>\n` +
         `{#if count > 0}<strong>on</strong>{/if}\n<p>{count}</p>\n`,
     };
-    const { models, plans } = await analyzeFiles(files);
-    expect([...models.get('/App.svelte')!.scriptConstEnv]).toEqual([['count', 0]]);
+    const { plans } = await analyzeFiles(files);
     expect(plans.get('/Toggle.svelte')!.constFold.get('count')).toBe(0);
 
     const out = await shakeSound(files);
@@ -103,11 +101,7 @@ describe('owner-local constant folding at call sites (docs §13.1)', () => {
         `<script>\n  let { value } = $props();\n</script>\n` +
         `{#if value === 2}<b>two</b>{:else}<i>other</i>{/if}\n`,
     };
-    const { models, plans } = await analyzeFiles(files);
-    expect([...models.get('/App.svelte')!.scriptConstEnv]).toEqual([
-      ['a', 1],
-      ['b', 2],
-    ]);
+    const { plans } = await analyzeFiles(files);
     expect(plans.get('/N.svelte')!.constFold.get('value')).toBe(2);
 
     const out = await shakeSound(files);
@@ -124,16 +118,12 @@ describe('owner-local constant folding at call sites (docs §13.1)', () => {
       '/C.svelte':
         `<script>\n  let { m, u, r } = $props();\n</script>\n` + `<span>{m}|{u}|{r}</span>\n`,
     };
-    const { models, plans } = await analyzeFiles(files);
-    const env = models.get('/App.svelte')!.scriptConstEnv;
-    expect(env.get('M')).toBe('mod');
-    expect(env.has('u')).toBe(true);
-    expect(env.get('u')).toBe(undefined); // bare `$state()` -> undefined
-    expect(env.get('r')).toBe('raw'); // `$state.raw(<arg>)` unwrapped
+    const { plans } = await analyzeFiles(files);
     const c = plans.get('/C.svelte')!.constFold;
     expect(c.get('m')).toBe('mod');
     expect(c.get('r')).toBe('raw');
     expect(c.has('u')).toBe(true);
+    expect(c.get('u')).toBe(undefined); // bare `$state()`
 
     await shakeSound(files);
   });
@@ -147,8 +137,7 @@ describe('owner-local constant folding at call sites (docs §13.1)', () => {
         `<script>\n  let { v } = $props();\n</script>\n` +
         `{#if v === 'k'}<b>k</b>{:else}<i>o</i>{/if}\n`,
     };
-    const { models, plans } = await analyzeFiles(files);
-    expect(models.get('/App.svelte')!.scriptConstEnv.has('K')).toBe(false);
+    const { plans } = await analyzeFiles(files);
     expect(plans.get('/C.svelte')!.constFold.has('v')).toBe(false);
     await shakeSound(files); // still sound (nothing folded)
   });
@@ -162,8 +151,7 @@ describe('owner-local constant folding at call sites (docs §13.1)', () => {
         `<script>\n  let { n } = $props();\n</script>\n` +
         `{#if n > 0}<b>pos</b>{:else}<i>zero</i>{/if}\n`,
     };
-    const { models, plans } = await analyzeFiles(files);
-    expect(models.get('/App.svelte')!.scriptConstEnv.has('count')).toBe(false); // written
+    const { plans } = await analyzeFiles(files);
     expect(plans.get('/C.svelte')!.constFold.has('n')).toBe(false);
     await shakeSound(files);
   });
@@ -180,8 +168,7 @@ describe('owner-local constant folding at call sites (docs §13.1)', () => {
         `<script>\n  let { v } = $props();\n</script>\n` +
         `{#if v === 'x'}<b>x</b>{:else}<i>o</i>{/if}\n`,
     };
-    const { models, plans } = await analyzeFiles(files);
-    expect(models.get('/App.svelte')!.scriptConstEnv.has('text')).toBe(false); // bind: writes it
+    const { plans } = await analyzeFiles(files);
     expect(plans.get('/C.svelte')!.constFold.has('v')).toBe(false);
     await shakeSound(files);
   });
@@ -194,12 +181,7 @@ describe('owner-local constant folding at call sites (docs §13.1)', () => {
       '/C.svelte':
         `<script>\n  let { text, size } = $props();\n</script>\n` + `<span>{text}|{size}</span>\n`,
     };
-    const { models, plans } = await analyzeFiles(files);
-    const env = models.get('/App.svelte')!.scriptConstEnv;
-    // `label` is bound by BOTH the script const and the `{#each as label}` binder,
-    // so it is shadowed and excluded; `size` (bound once) is still admitted.
-    expect(env.has('label')).toBe(false);
-    expect(env.get('size')).toBe('lg');
+    const { plans } = await analyzeFiles(files);
     // `text={label}` at the call site is the each-binding -> dynamic, never folded.
     expect(plans.get('/C.svelte')!.constFold.has('text')).toBe(false);
     // `size` is a genuine owner const -> folds (the exclusion is precise, not blanket).
@@ -214,10 +196,9 @@ describe('owner-local constant folding at call sites (docs §13.1)', () => {
         `{#snippet row(label)}<Child text={label} />{/snippet}\n{@render row('a')}\n`,
       '/Child.svelte': `<script>\n  let { text } = $props();\n</script>\n<span>{text}</span>\n`,
     };
-    const { models, plans } = await analyzeFiles(files);
+    const { plans } = await analyzeFiles(files);
     // `label` is bound by BOTH the script const and the `{#snippet row(label)}`
     // parameter, so the `{label}` at the call site is the snippet param -> excluded.
-    expect(models.get('/App.svelte')!.scriptConstEnv.has('label')).toBe(false);
     expect(plans.get('/Child.svelte')!.constFold.has('text')).toBe(false);
     await shakeSound(files);
   });
@@ -231,8 +212,7 @@ describe('owner-local constant folding at call sites (docs §13.1)', () => {
         `<script>\n  let { v } = $props();\n</script>\n` +
         `{#if v === 2}<b>two</b>{:else}<i>o</i>{/if}\n`,
     };
-    const { models, plans } = await analyzeFiles(files);
-    expect(models.get('/App.svelte')!.scriptConstEnv.has('d')).toBe(false);
+    const { plans } = await analyzeFiles(files);
     expect(plans.get('/C.svelte')!.constFold.has('v')).toBe(false);
     await shakeSound(files);
   });
@@ -245,10 +225,7 @@ describe('owner-local constant folding at call sites (docs §13.1)', () => {
       '/C.svelte':
         `<script>\n  let { o, s } = $props();\n</script>\n` + `<span>{o.a}|{s.a}</span>\n`,
     };
-    const { models, plans } = await analyzeFiles(files);
-    const env = models.get('/App.svelte')!.scriptConstEnv;
-    expect(env.has('obj')).toBe(false); // object literal -> not a Literal
-    expect(env.has('st')).toBe(false); // `$state({...})` proxy -> deep-mutable, excluded
+    const { plans } = await analyzeFiles(files);
     const c = plans.get('/C.svelte')!;
     expect(c.constFold.has('o')).toBe(false);
     expect(c.constFold.has('s')).toBe(false);

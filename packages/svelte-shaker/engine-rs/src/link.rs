@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hashbrown::{HashMap, HashSet};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// The name an import binds from its source when it is the whole namespace object.
 const NAMESPACE: &str = "*";
@@ -93,29 +93,28 @@ struct SvelteFacts {
     has_hidden_callers: bool,
 }
 
-/// The engine's input, without the sources: the caller has them by `module`.
-#[derive(Serialize)]
-pub struct Linked<'a> {
-    pub files: Vec<LinkedFile<'a>>,
-    pub edges: Vec<Edge<'a>>,
-    /// Engine ids of the components with a consumer the engine cannot see.
-    pub escaped: Vec<String>,
+/// The program the engine analyzes, by its own ids: a component's is its bundler id with
+/// `.svelte` at the end, which a `.svx` lacks.
+pub struct Program {
+    /// In the order the graph lists them, which numbers the specialized copies.
+    pub components: Vec<Component>,
+    pub edges: Vec<Edge>,
+    /// The components with a consumer the engine cannot see.
+    pub escaped: HashSet<String>,
 }
 
-#[derive(Serialize)]
-pub struct LinkedFile<'a> {
-    /// The engine's id, which differs from `module` for a `.svx`, say.
+pub struct Component {
     pub id: String,
-    pub module: &'a str,
+    /// The bundler's id.
+    pub module: String,
+    pub code: String,
 }
 
 /// In `from`, the tag `local` renders `to`.
-#[derive(Serialize)]
-pub struct Edge<'a> {
+pub struct Edge {
     pub from: String,
-    pub local: &'a str,
+    pub local: String,
     pub to: String,
-    pub kind: &'static str,
 }
 
 /// What an exported name denotes, as far as components are concerned.
@@ -137,25 +136,42 @@ struct Origin<'a> {
 type Exports<'a> = HashMap<&'a str, Option<Origin<'a>>>;
 
 /// Link `graph`; the modules in `preserved` are escaped whatever their use.
-pub fn link_graph<'a>(graph: &'a CapturedGraph, preserved: &'a [String]) -> Linked<'a> {
+pub fn link_graph(graph: &CapturedGraph, preserved: &[String]) -> Program {
     let view = View::new(graph.environments.iter(), preserved);
     let engine_ids = assign_engine_ids(&view.components);
-    let engine_id = |module: &str| engine_ids.get(module).cloned();
 
-    let mut files = Vec::with_capacity(view.components.len());
+    let mut components = Vec::with_capacity(view.components.len());
     let mut edges = Vec::new();
     for component in &view.components {
-        let from = &engine_ids[component.id];
-        files.push(LinkedFile { id: from.clone(), module: component.id });
+        let id = &engine_ids[component.id];
         for (&local, &child) in &component.renders {
             // A component that did not survive tree-shaking is not analyzed: it is left as
             // written, and the real build verifies that it stays dead.
-            let Some(to) = engine_id(child) else { continue };
-            edges.push(Edge { from: from.clone(), local, to, kind: edge_kind(local, child) });
+            let Some(to) = engine_ids.get(child) else { continue };
+            edges.push(Edge { from: id.clone(), local: local.to_string(), to: to.clone() });
+        }
+        components.push(Component {
+            id: id.clone(),
+            module: component.id.to_string(),
+            code: component.code.to_string(),
+        });
+    }
+    let escaped = view.escaped.iter().filter_map(|id| engine_ids.get(id).cloned()).collect();
+    Program { components, edges, escaped }
+}
+
+impl CapturedGraph {
+    /// Treat the components in `ids` as ones nothing is known about, which leaves them as
+    /// written and escapes whatever they import.
+    pub fn forget(&mut self, ids: &HashSet<String>) {
+        for module in self.environments.iter_mut().flat_map(|e| &mut e.modules) {
+            if let ModuleKind::Svelte { facts, .. } = &mut module.kind {
+                if ids.contains(&module.id) {
+                    *facts = None;
+                }
+            }
         }
     }
-    let escaped = view.escaped.iter().filter_map(|id| engine_id(id)).collect();
-    Linked { files, edges, escaped }
 }
 
 /// What `after` does with components that `before` did not, as messages; empty when a
@@ -182,7 +198,7 @@ pub fn graph_regressions(before: &CapturedEnvironment, after: &CapturedEnvironme
     appeared.chain(rendered).chain(escaped).collect()
 }
 
-struct Component<'a> {
+struct LiveComponent<'a> {
     id: &'a str,
     code: &'a str,
     /// Tag -> the component it renders.
@@ -191,7 +207,7 @@ struct Component<'a> {
 
 /// One program out of every environment's live components.
 struct View<'a> {
-    components: Vec<Component<'a>>,
+    components: Vec<LiveComponent<'a>>,
     escaped: BTreeSet<&'a str>,
 }
 
@@ -232,8 +248,8 @@ impl<'a> View<'a> {
 fn merge_components<'a>(
     linkers: &[Linker<'a>],
     escaped: &mut BTreeSet<&'a str>,
-) -> Vec<Component<'a>> {
-    let mut merged: Vec<Component> = Vec::new();
+) -> Vec<LiveComponent<'a>> {
+    let mut merged: Vec<LiveComponent> = Vec::new();
     let mut index: HashMap<&str, usize> = HashMap::new();
     let mut excluded: HashSet<&str> = HashSet::new();
     for linker in linkers {
@@ -250,7 +266,7 @@ fn merge_components<'a>(
                 excluded.insert(id);
             } else if previous.is_none() {
                 index.insert(id, merged.len());
-                merged.push(Component { id, code, renders });
+                merged.push(LiveComponent { id, code, renders });
             }
         }
     }
@@ -559,7 +575,7 @@ fn exports_of(facts: &JsFacts) -> Exports<'_> {
 
 /// The engine recognizes a component by its `.svelte` suffix, which a bundler id need not
 /// have (`Doc.svx`, `Icon.svelte?raw-svg`), so give such a module one.
-fn assign_engine_ids<'a>(components: &[Component<'a>]) -> HashMap<&'a str, String> {
+fn assign_engine_ids<'a>(components: &[LiveComponent<'a>]) -> HashMap<&'a str, String> {
     let mut taken: HashSet<String> = components.iter().map(|c| c.id.to_string()).collect();
     let mut ids = HashMap::with_capacity(components.len());
     for component in components {
@@ -571,14 +587,4 @@ fn assign_engine_ids<'a>(components: &[Component<'a>]) -> HashMap<&'a str, Strin
         ids.insert(component.id, id);
     }
     ids
-}
-
-fn edge_kind(local: &str, child: &str) -> &'static str {
-    if local.contains('.') {
-        "namespace"
-    } else if child.ends_with(SVELTE_EXT) {
-        "default-svelte"
-    } else {
-        "barrel"
-    }
 }

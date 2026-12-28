@@ -1,18 +1,17 @@
-//! Source-level transform + emit (docs/RUST-MIGRATION.md M5): the Rust port of
-//! transform.ts + css.ts. It edits the original `.svelte` source by surgical span
-//! removal/overwrite — the `magic-string` counterpart is `MagicEdit` below.
+//! `MagicEdit`: the shake edits the original `.svelte` source by surgical span
+//! removal/overwrite, and this records and renders those edits.
 
-/// A minimal `magic-string` equivalent: records span edits (which MAY overlap) and
-/// renders them with magic-string's chunk semantics (see `render`). Offsets are
-/// **UTF-16 code units** (JS string indices, what the Svelte AST and magic-string
-/// use), so editing is correct for non-ASCII source — not just ASCII. Only the ops
-/// the always-on-folds transform needs are provided (remove / overwrite); inserts
-/// (appendLeft) are monomorphization-only.
+/// Records span edits (which MAY overlap) and renders them: the source is cut at every
+/// edit boundary and the edits replay in call order, so overlapping removes union and a
+/// later overwrite of a range wins (see `render`). Offsets are **UTF-16 code units** (JS
+/// string indices, what the Svelte AST uses), so editing is correct for non-ASCII source
+/// — not just ASCII. The ops are remove / overwrite; inserts (`append_left`) are
+/// monomorphization-only.
 pub struct MagicEdit {
     source: Vec<u16>,
     /// `(start, end, replacement)`; `remove` is `overwrite` with an empty string.
     edits: Vec<(usize, usize, Vec<u16>)>,
-    /// `appendLeft` insertions: `(index, content)`, emitted just before the
+    /// `append_left` insertions: `(index, content)`, emitted just before the
     /// original unit at `index` (left of the chunk starting there), in call order.
     /// Used by monomorphization's call-site rewrite to inject variant imports.
     inserts: Vec<(usize, Vec<u16>)>,
@@ -35,8 +34,8 @@ impl MagicEdit {
         self.edits.push((start, end, content.encode_utf16().collect()));
     }
 
-    /// Insert `content` immediately before the original unit at `index` (magic-string
-    /// `appendLeft`).  Repeated calls at the same index keep call order.
+        /// Insert `content` immediately before the original unit at `index`.  Repeated
+        /// calls at the same index keep call order.
     pub fn append_left(&mut self, index: usize, content: &str) {
         self.inserts.push((index, content.encode_utf16().collect()));
     }
@@ -61,21 +60,16 @@ impl MagicEdit {
     }
 
     pub fn render(&self) -> String {
-        // Faithful magic-string chunk model. Split the source into ATOMIC segments at
-        // every edit boundary, then replay the edits in CALL ORDER: a `remove` empties
-        // every segment it covers; an `overwrite` empties them too but anchors its
-        // content on the first (magic-string keeps the replacement on the range's first
-        // chunk and empties the rest). This reproduces magic-string — hence the TS
-        // `magic-string` engine — byte-for-byte on the overlaps the engine produces:
-        //  - Two overlapping REMOVES UNION (magic-string splits the already-emptied
-        //    chunk and empties the remainder). `remove_type_member` emits exactly such a
-        //    pair when it drops the LAST type member whose predecessor is also dropped
-        //    (`[a.start, b.start)` then `[a.end, b.end)`); the old "later edit supersedes
-        //    the earlier" rule dropped the earlier remove whole, leaving the predecessor
-        //    member behind (a native/TS divergence).
-        //  - A later edit that fully re-covers an earlier one wins (a `drop` removing a
-        //    whole `$props()` property empties the segment holding an earlier
-        //    `substitute` overwrite of the key inside it — content gone), as magic-string does.
+                // Split the source into ATOMIC segments at every edit boundary, then replay the
+                // edits in CALL ORDER: a `remove` empties every segment it covers; an `overwrite`
+                // empties them too but anchors its content on the first. So on overlaps:
+                //  - Two overlapping REMOVES UNION. `remove_type_member` emits exactly such a
+                //    pair when it drops the LAST type member whose predecessor is also dropped
+                //    (`[a.start, b.start)` then `[a.end, b.end)`); letting the later edit
+                //    supersede the earlier one would leave the predecessor member behind.
+                //  - A later edit that fully re-covers an earlier one wins (a `drop` removing a
+                //    whole `$props()` property empties the segment holding an earlier
+                //    `substitute` overwrite of the key inside it — content gone).
         let len = self.source.len();
         // Segment boundaries: 0, len, and every edit's clamped start/end.
         let mut bounds: Vec<usize> = Vec::with_capacity(self.edits.len() * 2 + 2);
@@ -114,7 +108,7 @@ impl MagicEdit {
             .filter_map(|k| seg_out[k].as_ref().map(|b| (bounds[k], bounds[k + 1], b.as_slice())))
             .collect();
 
-        // `appendLeft` insertions, stable-sorted by index (call order preserved on ties).
+        // `append_left` insertions, stable-sorted by index (call order preserved on ties).
         let mut inserts: Vec<&(usize, Vec<u16>)> = self.inserts.iter().collect();
         inserts.sort_by_key(|e| e.0);
 
@@ -123,7 +117,7 @@ impl MagicEdit {
         let mut si = 0usize;
         let mut ii = 0usize;
         // Merge span edits and point insertions in source order.  On a tie at index
-        // `p`, the insertion is emitted first (`appendLeft` attaches left of the
+        // `p`, the insertion is emitted first (`append_left` attaches left of the
         // chunk that a span edit at `p` would replace).
         loop {
             let span_start = active.get(si).map(|e| e.0);
@@ -199,7 +193,7 @@ mod tests {
 
     #[test]
     fn later_overlapping_edit_supersedes_earlier() {
-        // magic-string: the later-recorded overwrite of an overlapping range wins.
+                // The later-recorded overwrite of an overlapping range wins.
         let mut s = MagicEdit::new("0123456789");
         s.overwrite(2, 8, "X"); // earlier
         s.overwrite(0, 10, "Y"); // later, contains the first -> supersedes it
@@ -208,13 +202,11 @@ mod tests {
 
     #[test]
     fn partially_overlapping_removes_union() {
-        // magic-string: two `remove`s that partially overlap UNION — it splits the
-        // already-emptied chunk and empties the remainder, so the removed region is
-        // `[min(start), max(end))`. This is exactly the pair `remove_type_member` emits
-        // when it drops the LAST type member whose predecessor is also dropped
-        // (`[a.start, b.start)` then `[a.end, b.end)`); the removed span must cover both
-        // members, not just the later one. Regression for the native-engine bug where
-        // the dropped predecessor member was left behind.
+                // Two `remove`s that partially overlap UNION, so the removed region is
+                // `[min(start), max(end))`. This is exactly the pair `remove_type_member` emits
+                // when it drops the LAST type member whose predecessor is also dropped
+                // (`[a.start, b.start)` then `[a.end, b.end)`); the removed span must cover both
+                // members, not just the later one.
         let mut s = MagicEdit::new("0123456789");
         s.remove(2, 6); // idx0: [2,6)
         s.remove(4, 8); // idx1: [4,8), overlaps -> union [2,8)
@@ -225,7 +217,7 @@ mod tests {
     fn later_remove_empties_an_earlier_overwrite_it_covers() {
         // The real engine overlap (docs): a `drop` removing a whole `$props()` property
         // empties the segment holding an earlier `substitute` overwrite of the key
-        // inside it — so the substituted content is gone, matching magic-string.
+                // inside it — so the substituted content is gone.
         let mut s = MagicEdit::new("0123456789");
         s.overwrite(3, 5, "XX"); // idx0: substitute inside the property
         s.remove(2, 7); // idx1: drop the whole property, covering the overwrite

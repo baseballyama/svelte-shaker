@@ -1,20 +1,20 @@
-//! The engine's internal template IR (docs/RUST-MIGRATION.md M4; docs/ARCHITECTURE.md §6.4).
+//! The engine's internal template IR.
 //!
 //! A typed view of the template STRUCTURE, built by [`from_value`] from the
 //! svelte/compiler-shaped JSON `Value` the engine consumes. There is no direct
-//! rsvelte-tree → IR converter: the native path turns rsvelte's tree into that same `Value`
-//! form (`engine-scan-native/src/parse.rs` `parse_to_value`) and then calls `from_value`. It replaces the per-fixpoint-round re-walking of the
-//! `Value` template in the dead-branch scan (`compute_fold_spans_ir`) and
-//! `build_model`'s binder / escape reads with a fast typed walk; the rest of the
-//! engine (shake_body, css, eval) still reads the `Value`.
+//! rsvelte-tree → IR converter: `engine-scan-native` turns rsvelte's tree into that same
+//! `Value` form (`src/parse.rs` `parse_to_value`) and then calls `from_value`. It replaces
+//! the per-fixpoint-round re-walking of the `Value` template in the dead-branch scan
+//! (`compute_fold_spans_ir`) and the model's binder / escape reads with a fast typed walk;
+//! the rest of the engine (shake_body, css, eval) still reads the `Value`.
 //!
-//! Scope (deliberately bounded — see the M4 inventory): the IR types the TEMPLATE
+//! Scope (deliberately bounded): the IR types the TEMPLATE
 //! structure — the part that is large and re-walked every fixpoint round. The two
 //! things the engine reads that are NOT template structure stay as `serde_json::Value`
 //! sub-trees, unchanged:
 //!  - JS EXPRESSIONS (a `{#if}` test, an attribute `{expr}`, the instance `<script>`)
-//!    — the engine's `eval.rs` / import / prop analysis already reads that ESTree JSON. Keeping them Value leaves
-//!    `eval.rs` untouched and its existing pins intact. These Values are small.
+//!    — the engine's `eval.rs` / import / prop analysis already reads that ESTree JSON.
+//!    Keeping them Value leaves `eval.rs` untouched. These Values are small.
 //!  - CSS (`<style>`) — `css.rs` reads it as Value; small (one block per file).
 //!
 //! An `{#if}` carries its source `span`, the offsets the transform edits against (UTF-16
@@ -24,7 +24,7 @@
 //!
 //! A catch-all forfeits some of the "a missed node kind is a compile error" benefit
 //! of typing, so it is fenced by three rules — the sole correctness criterion being
-//! byte-parity with the TS engine:
+//! the same results as a generic walk of the `Value`:
 //!  1. **Reproduce the engine's generic-walk behavior exactly.** The engine's `walk`
 //!     visits every node, reads no type-specific info for an un-handled tag/directive,
 //!     but DOES recurse into its expression. So a fallback node contributes nothing to
@@ -154,7 +154,7 @@ pub struct IfBlock<'a> {
     pub test: &'a Value,
     pub consequent: Fragment<'a>,
     pub alternate: Option<Fragment<'a>>,
-    /// The raw `{#if}` node Value — LOAD-BEARING, not a migration leftover. The typed
+        /// The raw `{#if}` node Value — LOAD-BEARING, not a leftover. The typed
     /// walk FINDs if-blocks fast (the per-round hot path), but the dead-branch DECISION
     /// (`decide_chain`) stays on Value: it evaluates the embedded-JS `{#if}` test,
     /// collects the `{:else if}` chain, reads arm spans, and returns the KEPT fragment
@@ -246,7 +246,7 @@ pub struct Root<'a> {
 }
 
 // =============================================================================
-// Value → IR converter — what `build_model` reads through. Maps the
+// Value → IR converter — what `build_model_full` reads through. Maps the
 // svelte/compiler JSON shape faithfully (verified against the real parser output).
 // =============================================================================
 

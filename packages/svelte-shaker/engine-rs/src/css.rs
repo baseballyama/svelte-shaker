@@ -1,4 +1,4 @@
-//! CSS rule removal (css.ts): drop `<style>` rules whose class selectors can
+//! CSS rule removal: drop `<style>` rules whose class selectors can
 //! never be produced by the (bounded) set of classes the template can render.
 
 use serde_json::Value;
@@ -97,8 +97,7 @@ fn sorted_by_start(dead: &[Span]) -> Vec<Span> {
 /// Is `node`'s span fully inside any dead span?  `dead_starts` is sorted by start,
 /// so the only candidate that can contain `node.start` is the rightmost span whose
 /// start is `<= node.start` (binary search) — O(log m) per node.  A miss from an
-/// unusual nesting only UNDER-prunes (the sound, conservative direction).  Mirrors
-/// `containedInDead` in css.ts.
+/// unusual nesting only UNDER-prunes (the sound, conservative direction).
 fn contained_in_dead(node: &Value, dead_starts: &[Span]) -> bool {
     if dead_starts.is_empty() {
         return false;
@@ -115,10 +114,9 @@ pub(crate) fn compute_possible_classes(model: &Model, env: &Env, set_env: &SetEn
     let mut unbounded = false;
     let dead_starts = sorted_by_start(dead);
     walk(get(&model.ast, "fragment"), &mut |node| {
-        // Fully inside a deleted region -> never renders, so it carries no class.
-        // (A contained node's descendants are contained too, so a flat walk skips
-        // them just the same — the TS engine additionally prunes the subtree, which
-        // is a perf-only difference that yields the identical class set.)
+                // Fully inside a deleted region -> never renders, so it carries no class.
+                // (A contained node's descendants are contained too, so a flat walk skips
+                // them just the same.)
         if contained_in_dead(node, &dead_starts) {
             return;
         }

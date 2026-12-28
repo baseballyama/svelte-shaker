@@ -4,6 +4,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
 import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
+import { expect } from 'vitest';
+import type { Shaken } from './engine';
 
 // Vitest runs test files concurrently across workers (forks OR threads), but
 // every worker that renders shares this oracle's temp dir.  A shared path makes
@@ -132,4 +134,26 @@ export async function renderGraphHtml(
 export function assertCompiles(source: string, filename: string): void {
   compile(source, { generate: 'client', filename, dev: false });
   compile(source, { generate: 'server', filename, dev: false });
+}
+
+/** `/Mid.svelte?shaker_variant=0` -> `./Mid__v0.svelte`, a name a file can have. */
+const variantFile = (specifier: string): string =>
+  `./${specifier.slice(1).replace('.svelte?shaker_variant=', '__v')}.svelte`;
+
+/** Every module of the shaken app compiles, and `/App.svelte` renders what it did before,
+ * specialized copies included. */
+export async function assertSameApp(files: Record<string, string>, out: Shaken): Promise<void> {
+  const specifiers = Object.keys(out.variants);
+  const wire = (code: string): string =>
+    specifiers.reduce((text, s) => text.replaceAll(s, variantFile(s)), code);
+  const shaken: Record<string, string> = { ...files };
+  for (const [id, code] of Object.entries(out.files)) shaken[id] = wire(code);
+  for (const [s, code] of Object.entries(out.variants)) shaken[variantFile(s).slice(1)] = code;
+  for (const [id, source] of Object.entries(shaken)) assertCompiles(source, id.slice(1));
+
+  const html = ({ '/App.svelte': source, ...rest }: Record<string, string>): Promise<string> => {
+    const deps = Object.fromEntries(Object.entries(rest).map(([id, code]) => [`.${id}`, code]));
+    return renderGraphHtml({ specifier: './App.svelte', source: source! }, deps, {});
+  };
+  expect(await html(shaken)).toBe(await html(files));
 }
