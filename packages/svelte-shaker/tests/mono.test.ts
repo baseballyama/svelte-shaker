@@ -12,7 +12,7 @@ import { memGraph } from './mem-graph';
 afterAll(() => cleanTmp());
 
 // ----------------------------------------------------------------------
-// Per-call-site monomorphization (docs §3 "monomorphization", §11, §13.2).  OPT-IN,
+// Per-call-site monomorphization (docs §3 "monomorphization", §13.2).  OPT-IN,
 // BAIL-SAFE, and — the property under test — NEVER BLOATING.
 //
 // value-set narrowing already removes every arm dead APP-WIDE, so monomorphization only shrinks the bundle

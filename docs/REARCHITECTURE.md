@@ -1,6 +1,6 @@
 # 再設計：予行ビルド方式（Capture → Analyze → Apply）
 
-> 状態：§9 の手順 1・2（Capture / Apply / Verify）は**実装済み**。Rust への一本化と lint は未着手。
+> 状態：§9 の手順 1〜7（予行ビルド、Rust への一本化、lint）は**実装済み**。残るのは手順 8 の型付き AST 化。
 > 検証環境：vite 8.4.6（rolldown 1.6.0）/ @sveltejs/kit 3.7.0 と 2.70.4 / svelte 5.63.0、および本リポジトリの lockfile（vite 8.3.5）。
 
 ## 1. 結論
@@ -157,7 +157,7 @@ JS モジュールの内容が変わっただけでは失敗しない。ビル�
 
 ## 5. Rust エンジン
 
-現エンジンは一見 Rust 化済みだが、実体は rsvelte の AST を `serde_json::Value` に変換して歩いている。
+エンジンは rsvelte の AST を `serde_json::Value` に変換して歩いている。型付き AST への移行は手順 8 で行う。
 
 | 部分 | 方針 |
 | --- | --- |
@@ -169,8 +169,8 @@ JS モジュールの内容が変わっただけでは失敗しない。ビル�
 
 新しい rsvelte は JS 式を oxc の AST で持つので、`<script>` とテンプレート内の式は、JS モジュールと同じ型で歩ける。
 
-**配布**：TS エンジンを消すと、prebuilt のない環境の受け皿がなくなる。同じ crate の WASM 版を用意し、
-fallback と playground（現在 TS エンジンをブラウザで実行）の両方に使う。
+**配布**：prebuilt のない環境とブラウザ（playground）では、同じ crate の WASM 版を使う。`svelte-shaker` に同梱する
+（[`ARCHITECTURE.md`](./ARCHITECTURE.md) §6.4）。
 
 ### 5.1 新しい rsvelte への移行
 
@@ -195,18 +195,18 @@ rsvelte の corpus（珍しい構文を集めたもの）では、両者が受�
 たどるので、同じ問題を持つ（公開済みの native 0.5.0 は、`a+a+…` を 1,000 項つなげた式で落ちる）。移行後の native は、
 深さが上限を超える AST を解析エラーとして断り、上限までは収まる大きさのスタックで処理する。
 
-**JS エンジンとの一致**も制約になる。特殊化の判定は `own_size` の大小で決まり、JS エンジンは
-`@rsvelte/compiler` 0.12.6、native は同じ版の crate を使って揃えている。後継の `@rsvelte/rsvelte` は Node 26 以上と
-特定の svelte 1 版を要求するので、公開パッケージの依存にはできない。native だけを移すと判定がずれうるため、
-**移行は TS エンジンの削除と同じリリースで出す**（§9）。
+特殊化の判定は `own_size` の大小で決まるので、compile の実装が変わると判定も変わり得る。TS エンジンは旧版の
+`@rsvelte/compiler` を使っていたため、**移行は TS エンジンの削除と同じリリースで出す**（§9）。
 
 移すのは `ShakeSession` だけでよい。`scan`、`scanProfile`、`scanViaValue`、`ScanDaemon`、`parseFiles`、`irComponentTags`
 は製品コードから呼ばれず、テストしか使わないので、`typed_scan.rs` ごと削除した。
 
-移行後、fixture・example・e2e の全件で、native の出力は特殊化の判定も含めて JS エンジンと byte 一致のままだった。
+移行後、fixture・example・e2e の全件で、native の出力は特殊化の判定も含めて TS エンジンと byte 一致のままだった。
+TS エンジンを消す前に全テストの入力で比べた結果も同じで、違いは `1e999` を含むコンポーネントだけだった。TS エンジンは
+`(1/0)` に畳み、Rust エンジンはそのまま残す。
 バイナリは darwin-arm64 で 6.4 MB から 3.8 MB になった。
 
-### 5.2 WASM 版の見込み
+### 5.2 WASM 版
 
 2026-12-28 に、同じ crate を `wasm32-unknown-unknown` 向けに試作して測った。対象は §5.1 と同じ 1,171 ファイルで、
 辺と特殊化はなし。どのエンジンも出力は同じだった。別の作業で負荷の高いマシンなので、時間は目安である。
@@ -222,29 +222,32 @@ rsvelte の corpus（珍しい構文を集めたもの）では、両者が受�
 - 大きさは `wasm-opt -Oz` 後で 3.7 MB（gzip 1.5 MB）。不要になる `@rsvelte/compiler` は 19 MB ある。
 - スタックを使い切ると、WASM では捕捉できる `RangeError` になり、プロセスは落ちない。上限の 1,000 段より浅くても
   起きる（`<div>` の入れ子では 300 段は処理でき、900 段で発生した）。
-- WASM では panic を `catch_unwind` で受けられず、呼び出し全体が失敗する。`own_size` が panic したときの扱いは
-  プラグインへの組み込み時に決める。
+- WASM では panic を `catch_unwind` で受けられず、呼び出し全体が失敗する。プラグインは警告して shake せずに
+  ビルドを続ける。
 
 native と WASM は同じ crate（`engine-scan-native`）から作り、入口だけを分ける（`napi_api.rs`、`wasm_api.rs`）。JS 側の
-入口は `src/wasm-engine.ts` で、環境に依存しない。Rust エンジン向けのテストは両方で実行する。プラグインからはまだ使わない。
+入口は `src/wasm-engine.ts` で、環境に依存しない。テストは両方で実行する。
 
 ## 6. 公開 API
 
-| 現在 | 新設計 |
+| 0.18 まで | 現在 |
 | --- | --- |
 | `entries` / `exclude` / `devOnly` | 廃止。グラフが範囲を決める |
-| `preserve` | 当面維持。escape は自動で決まるので、問題の切り分け用 |
+| `preserve` | 維持。escape は自動で決まるので、問題の切り分け用 |
 | `engine` / `parser` | 廃止。エンジンは 1 つ |
 | `dev` | 廃止（決定済み）。dev には全体グラフがない |
 | `monomorphize` / `verbose` | 維持 |
-| `svelteShaker(entries, resolve, readFile)` | `CapturedGraph` を受ける 1 関数に統一 |
-| `svelte-shaker/node`（FS 走査） | 廃止し、`svelte-shaker/lint` を新設（§7） |
+| `svelteShaker(entries, resolve, readFile)` | `shake(graph, options)` に統一 |
+| `svelte-shaker/node`（FS 走査） | 廃止。`svelte-shaker/lint` と `svelte-shaker capture` を新設（§7） |
 
-`engine` / `parser` は手順 6 まで維持する。既存の設定は throw するようになるため破壊的変更であり、changeset と移行メッセージが必要。
+廃止したオプションは、移行方法を示して throw する。
+
+`shake` が受け取るのは、モジュールの id、ソース、import の解決先だけである（`src/shake.ts`）。facts は内部で作る。
+解決先の書き漏らしは throw する。
 
 外部の利用者として、Bun 製フレームワーク [mochi](https://github.com/khromov/mochi) が `svelteShaker` と
-`svelte-shaker/node` を直接使っている。`CapturedGraph` は bundler に依存しない形なので、Bun のグラフから組み立てて
-渡せば移行できる。公開前に連絡し、必要な項目が足りるかを確認する。
+`svelte-shaker/node` を直接使っている。Bun のグラフから `shake` の入力を組み立てれば移行できる。公開前に連絡し、
+必要な項目が足りるかを確認する。
 
 ## 7. ESLint 連携
 
@@ -252,8 +255,9 @@ native と WASM は同じ crate（`engine-scan-native`）から作り、入口�
 （[#1557](https://github.com/sveltejs/eslint-plugin-svelte/pull/1557)）は一度 close されており、公開済みルールとの互換は
 考えなくてよい。
 
-**方針**：lint は自分でグラフを作らず、予行が残した グラフのファイル（置き場所は `cacheDir/svelte-shaker`。現在は読み込み後に消しており、残すのは手順 7） を読む。shake と
-lint が同じ事実を見るので、判定が食い違わない。
+**方針**：lint は自分でグラフを作らず、予行が残したグラフのファイル（`cacheDir/svelte-shaker/graph.json`）を読む。
+shake と lint が同じ事実を見るので、判定が食い違わない。入口は `unpassedProps(filename, source)`（`src/lint.ts`）で、
+prop 名の配列か、グラフがなければ `null` を返す。
 
 ```
 vite build ───────────┐
@@ -262,7 +266,7 @@ svelte-shaker capture ┘                      ▲
    （予行だけを行う CLI）          編集中のテキスト、更新されたファイル
 ```
 
-| 実験（`p` を渡す箇所を隠した §2 のケース） | FS 走査（現行） | グラフ利用 |
+| 実験（`p` を渡す箇所を隠した §2 のケース） | FS 走査（0.18） | グラフ利用 |
 | --- | --- | --- |
 | 必要な prop を「不要」と誤報 | 7 件中 6 件 | 0 件 |
 | 本当に不要な prop を報告（2 件） | 2 件 | 2 件 |
@@ -277,20 +281,19 @@ Kit 2 アプリの記録でも、アプリ内の未使用 prop だけを正し�
 | --- | --- |
 | 記録済みファイルが変わった | そのファイルだけ読み直し、解決先は記録を使う |
 | 変換を受けるファイル（ディスク上と記録が異なる）が変わった | 記録時と現在のコールサイトを両方数える |
-| 新しいファイル、新しい import 先 | 解決せず、そこで渡している prop 名を全コンポーネントで報告対象から外す |
-| 上記で spread または値としての利用がある | 次の capture まで何も報告しない |
-| グラフがない | ルールは何もせず、`svelte-shaker capture` の実行を 1 回だけ案内する |
+| 新しい import 先、追加された `.svelte` ファイル | 相対パスと、記録済みの解決先だけをたどって読む |
+| たどれない import（未知の alias、`import.meta.glob`、変数の `import()`）、読めない構文 | 直るか次の capture まで何も報告しない |
+| グラフがない | `null` を返す。ルールが `svelte-shaker capture` の実行を案内する |
 
-「`p` を渡すように編集」「新規ファイルから渡す」「spread する」「値として使う」など 7 シナリオを試し、すべて期待どおり
-だった。2 行目の「変換を受けるファイル」は未検証。
+グラフにはアプリ自身のファイルのハッシュも保存し、変わったかどうかの判定に使う。`node_modules` は対象外なので、
+依存を更新したら capture し直す。これらの挙動は `tests/lint.test.ts` で固定した。
 
 ### 7.2 利用者から見た動き
 
 - **CI**：`svelte-shaker capture && eslint .`。ビルド後に lint する構成なら capture は不要。
 - **エディタ**：最後に取ったグラフと編集中のテキストで判定する。ビルドは起動しない。型情報を使う lint が
   `svelte-kit sync` を前提にするのと同じ位置づけ。
-- **速度**：235 コンポーネントの Kit アプリで、読み込み 0.25 秒、JS エンジンでの全解析 2.5 秒（高負荷のマシンで
-  1 回）。保存ごとの判定には遅いので、モデルを保持し、変更ファイルだけ更新する。
+- **速度**：1 つのプロセスで結果を使い回し、ファイルの変更を調べるのは 1 秒に 1 回までにする。
 - lint では `live` を使わず、記録した全コールサイトを数える。使用中と数えすぎる側に倒れ、誤報にならない。
 
 ## 8. 既存テストの扱い
@@ -306,7 +309,7 @@ Kit 2 アプリの記録でも、アプリ内の未使用 prop だけを正し�
 
 - 30 個の golden fixture と差分 SSR オラクル（`tests/diff.ts`）はエンジンに依存しないので、そのまま残す。
 - §2 の表と hydration の実験を回帰テストに加える。
-- **TS エンジンは移行中の比較対象として残し、最後に消す。**
+- TS エンジンは移行中の比較対象として残し、全テストで一致を確かめてから消した。
 
 ## 9. 移行手順
 
@@ -320,11 +323,10 @@ Kit 2 アプリの記録でも、アプリ内の未使用 prop だけを正し�
    golden fixture は byte 一致、特殊化の判定が変わる fixture は 1 件ずつ理由を確認する。**実装済み**。
    **単独では公開しない**。
 5. **`link` の Rust 化**：barrel 追跡と escape 判定、Verify のグラフ比較を移し、`CapturedGraph` を受ける API にする。
-   **実装済み**。TS 版と同じテストを通し、ランダムなグラフでも結果を比べている。公開済みの native にはこの API が
-   ないので、プラグインが使うのは API の世代を上げる 6 から。
+   **実装済み**。TS 版と同じテストを通し、ランダムなグラフ 900 件でも結果が一致した。
 6. **TS エンジンの削除**：同じ crate の WASM 版を fallback と playground に使い、C のテストを移し、旧オプションと
-   `@rsvelte/compiler` への依存を廃止する。**4〜6 をまとめて公開する**。
-7. **lint**：`svelte-shaker capture` と `svelte-shaker/lint` を追加し、`svelte-shaker/node` を廃止する。
+   `@rsvelte/compiler` への依存を廃止する。**実装済み**。4〜7 をまとめて公開する。
+7. **lint**：`svelte-shaker capture` と `svelte-shaker/lint` を追加し、`svelte-shaker/node` を廃止する。**実装済み**。
 8. **型付き AST 化と高速化**：`Value` をやめる。出力は byte 一致で検証する。
 
 健全性の問題は 2 で解決し、Rust への一本化（3〜6）や lint（7）を待たずに出荷できる。

@@ -290,7 +290,7 @@ interface TransformContext {
 }
 
 /**
- * Real shaken→original mappings are a later engine milestone (docs/RUST-MIGRATION.md).
+ * The engine does not map shaken source back to the original (docs/ARCHITECTURE.md §6.3).
  * `{ mappings: '' }` is Rollup's explicit "no map declared"; leaving `map` out would
  * raise SOURCEMAP_BROKEN.
  */

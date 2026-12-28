@@ -4,9 +4,9 @@
 > dead code をツリーシェイクしてから Svelte コンパイラへ渡す Vite プラグイン。
 > いわば **「Svelte 版 Rollup tree-shaking」**。
 
-最終的には性能のため中核エンジンを Rust（[rsvelte](https://github.com/baseballyama/rsvelte) = OXC 上の
-Svelte5 コンパイラ移植）で実装する。本書はまず TypeScript で動かしつつ、最初から Rust へ
-無理なく差し替えられる層構造を定義する。
+中核のエンジンは Rust で書かれ、[rsvelte](https://github.com/baseballyama/rsvelte)（OXC 上の Svelte5 コンパイラ移植）で
+Svelte を読む。本書は最適化と健全性の考え方を扱う。グラフの取得、照合、lint は
+[`REARCHITECTURE.md`](./REARCHITECTURE.md) を参照。
 
 > **スコープ（決定済み）**：**Svelte5 runes 専用**（`$props()` / `$derived` / `$effect`）。
 > **未使用・定数畳み済み prop は署名から落とす（攻め）**を既定とする。詳細は §12。
@@ -148,8 +148,8 @@ fold / constant fold / value-set narrowing）は**常時オン**にし、形状�
   保つので安全・低コスト・コードサイズ増なし。この 3 段はスイッチを持たない（bail-safe で出力が増える
   ことは無い）。
 - ¹ **monomorphization は Vite プラグインでは既定 ON**（net-win ゲートで肥大しないため。下記）。
-  `monomorphize: false` で OFF にできる（ビルド時間と圧縮率のトレードオフ）。環境フリーのエンジン API
-  （`svelteShakerWithMono` / `DEFAULT_MONO_OPTIONS`）は既定 OFF で、プラグインの `resolveMono` が ON に倒す。
+  `monomorphize: false` で OFF にできる（ビルド時間と圧縮率のトレードオフ）。`shake(graph, options)` では既定 OFF
+  （特殊化したモジュールを呼び出し側が配信する必要があるため）。
 
 #### value-set narrowing（「使わない variant を消す」主力）
 
@@ -207,13 +207,13 @@ value-set narrowing で削った後、`<Button variant="primary">` の**呼び�
    各生 `<X/>`（通常コンポーネントはベース residual、candidate の variant は variant ソースをパースして C の
    import マップで `<X/>` を解決）。到達ルート＝**shake entries**（Shell が全 `.svelte` を渡すため、
    他コンポーネントから render される entry は落とし、真の import グラフ根のみをルートにする）。
-3. **`ownSize(residual)`**：`svelte/compiler` の `compile({generate:'client',dev:false})` で client JS に
-   コンパイルした `js.code.length`（per-module の byte 代理。共有 npm/.ts 依存は両シナリオで同一なので無視可）。
+3. **`own_size(residual)`**：rsvelte の `compile` で client JS に
+   コンパイルした長さ（per-module の byte 代理。共有 npm/.ts 依存は両シナリオで同一なので無視可）。
    メモ化。コンパイルエラーは「サイズ不能」として当該子を非特殊化（skip）。
 4. **2 シナリオ測定**：candidate 子 C（dedup 済み variant 集合 `{V1..Vk}`, `k ≤ maxVariants`）について、
-   - `Σ_base` ＝ entries から**ベースシナリオ**で到達するコンポーネント集合の `ownSize(ベース residual)` 合計。
+   - `Σ_base` ＝ entries から**ベースシナリオ**で到達するコンポーネント集合の `own_size(ベース residual)` 合計。
    - `Σ_spec` ＝ 同じ到達性だが C を variant に置換：C のサイトは Vi を render、C.base は除去、各 Vi は自分の
-     生子を render。variant は `ownSize(Vi)`、それ以外はベースサイズ。
+     生子を render。variant は `own_size(Vi)`、それ以外はベースサイズ。
    - **`Σ_spec < Σ_base * (1 - minSavings)` のときだけ C を特殊化**（厳密純減）。それ以外はベース維持。
      candidate 同士は**互いに独立**に同一ベースへ評価する（相互作用は後続。常にベース比較＋厳密純減なので
      union が肥大することはない＝健全）。判断に迷えば**特殊化しない**。
@@ -222,10 +222,10 @@ value-set narrowing で削った後、`<Button variant="primary">` の**呼び�
 なることが構成的に保証される。import は `virtual:shaker/Button?shaker_variant=<n>` 相当の仮想モジュールへ
 張り替え、同形状は dedup する。**Vite プラグインでは既定 ON**（肥大しないため）。
 
-> **実装状況（M6 + net-win ゲート / 実装済み）**：エンジン（`src/mono.ts`）が **コールサイトごとの特殊化
+> **実装状況（M6 + net-win ゲート / 実装済み）**：エンジン（`engine-rs/src/mono.rs`）が **コールサイトごとの特殊化
 > residual・dedup マップ・測定ベースの純減ゲート**を計算する。**Vite プラグインでは既定 ON** で、
 > `shaker({ monomorphize: false })` で OFF（ビルドを速くする）。環境フリーの
-> エンジン API（`svelteShakerWithMono(entries, …, { enabled: true, maxVariants, minSavings })`）は既定 OFF で、
+> `shake(graph, options)` は、特殊化したモジュールを呼び出し側が配信する必要があるので既定 OFF で、
 > OFF のときは value-set narrowing 出力と**完全に byte 一致**（挙動不変）。
 >
 > - **健全性（構成的）**：特殊化するのは (1) **生きている**コールサイト（dead `{#if}` span 内は除外、
@@ -306,94 +306,48 @@ value-set narrowing で削った後、`<Button variant="primary">` の**呼び�
 #### `.svelte` の外にある消費者と module escape
 
 コンポーネントは `.svelte` のテンプレート以外からも使われる（`mount(Comp, { props })`、動的 `import()`、entry
-など）。そこで渡される prop はエンジンに見えないため、そうしたコンポーネントは `AnalyzeInput.escaped` に入れ、
+など）。そこで渡される prop はエンジンに見えないため、そうしたコンポーネントは escape とみなし、
 whole-component bail（§4.1 の accessors / customElement / escape と同じ経路）に合流させる。escape した
 コンポーネントは **fold も unused 報告もされない**が、**自身のコールサイト（子への使用）は引き続き数える**。
 
-この集合は、実際のビルドが作ったモジュールグラフから `linkGraph`（`src/link.ts`）が求める。規則と、`node_modules`
+この集合は、実際のビルドが作ったモジュールグラフから `link_graph`（`engine-rs/src/link.rs`）が求める。規則と、`node_modules`
 や仮想モジュールを含めて漏れがないことの根拠は [`REARCHITECTURE.md`](./REARCHITECTURE.md) §4.3 を参照。
 `preserve` オプションは同じ集合にユーザーが手で足すための逃げ道で、過剰指定は常に安全側に倒れる。
 
-`svelte-shaker/node` の `computeEscapedComponents` は、ビルドを走らせずにファイル走査で近似する版である。
-見えない消費者が残るため、プラグインは使わない。
-
 ---
 
-## 5. 層構造（Shell / Engine / IR）
+## 5. 層構造（Shell / Engine）
 
-Rust 差し替えを最初から可能にするため、**環境グルー（Shell）** と
-**Svelte の賢さ（Engine）** を厳密に分離し、間を **安定した IR / データ契約**でつなぐ。
+**環境グルー（Shell）** と **Svelte の賢さ（Engine）** を分け、間は JSON だけでつなぐ。
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│  Shell  =  Vite プラグイン（常に JS/TS）                      │
-│  ・フック（buildStart / resolveId / transform）              │
-│  ・モジュール解決（this.resolve — Vite エコシステム互換のため JS 必須）│
-│  ・ファイル IO / キャッシュ / HMR ポリシー / 診断の表示      │
-└───────────────▲───────────────────────────┬─────────────────┘
-        EngineResponse                 EngineRequest（= IR）
-┌───────────────┴───────────────────────────▼─────────────────┐
-│  Engine  =  解析 + 変換のコア（TS 実装 → Rust 実装に差替）   │
-│  ・parse（Svelte AST）                                       │
-│  ・whole-program 解析（PropProfile・fixpoint）               │
-│  ・部分評価（substitute → fold → DCE）                       │
-│  ・Svelte ソース再生成（+ sourcemap）                        │
-└─────────────────────────────────────────────────────────────┘
+┌ Shell（TypeScript、packages/svelte-shaker/src）────────────────────────┐
+│ vite.ts / rehearsal.ts / capture.ts  予行、差し替え、照合              │
+│ lint.ts / cli.ts                     記録したグラフを linter に渡す    │
+│ shake.ts                             Vite を使わない利用者向けの入口   │
+│ facts.ts / parse.ts                  各モジュールの facts、最終検査    │
+└──────────┬────────────────────────────────────▲───────────────────────┘
+     ModuleGraph（JSON）                    ソースと判定（JSON）
+┌──────────▼────────────────────────────────────┴───────────────────────┐
+│ Engine（Rust、IO なし）                                                │
+│ engine-rs           link → 解析 → 変換 → 特殊化                        │
+│ engine-scan-native  rsvelte での parse / compile、napi と WASM の入口  │
+└────────────────────────────────────────────────────────────────────────┘
 ```
 
-**Shell が握るもの**：Vite のフック、`this.resolve` によるモジュール解決
-（プラグインエコシステム互換のため JS に残す）、ファイル読み込み、キャッシュ、
-dev/HMR の方針、診断のターミナル表示。
+- **Shell が握るもの**：Vite のフック、モジュール解決（プラグインとの互換のため JS に残す）、ファイル IO、診断の表示、
+  `svelte/compiler` による出力の最終検査。
+- **Engine が握るもの**：Svelte 固有の判断のすべて。ファイル、時刻、環境変数に触れない。
 
-**Engine が握るもの**：Svelte 固有の全処理。env 非依存・純粋関数的にし、入出力を IR で固定する。
+### 5.1 境界のデータ
 
-### 5.1 エンジン境界の IR（データ契約）
+| 向き | 中身 | 定義 |
+| --- | --- | --- |
+| Shell → Engine | モジュールグラフ。`.svelte` はソース、JS は import と利用の facts だけを持つ | `src/graph.ts`、`engine-rs/src/link.rs` |
+| Engine → Shell | 変わったソース、特殊化したコピー、畳まなかった理由 | `src/engine.ts` の `Decision` |
+| Engine → Shell（lint） | 定数の prop、取り得る値、誰も渡さない prop | `src/engine.ts` の `Explanation` |
 
-```ts
-// コンポーネント識別子：解決済み絶対パス（+ 必要なら export 名）
-type ComponentId = string;
-
-// 1 prop の、全サイトにわたる抽象値（§2.2 の束）
-type PropAbstraction =
-  | { kind: 'bottom' } // まだ呼び出しなし
-  | { kind: 'const'; value: JsonLiteral } // 単一定数に収束
-  | { kind: 'multi'; values: JsonLiteral[] } // 到達可能値集合（value-set narrowing / monomorphization）
-  | { kind: 'dynamic' } // 使われている・値不定
-  | { kind: 'top'; reason: BailReason }; // 削除不可（escape / rest / spread …）
-
-// 解析が各コンポーネントに対して出す「計画」
-interface ComponentPlan {
-  id: ComponentId;
-  bail: boolean; // 完全 bail なら素通し（accessors/customElement/escape）
-  reasons: BailReason[];
-  bailedProps: Set<string>; // 部分 bail：この prop だけ ⊤（spread後勝ち/rest/bind）
-  removable: Map<string, JsonLiteral>; // unused-prop fold：default で畳む prop
-  constFold: Map<string, JsonLiteral>; // constant fold：確定定数で畳む prop
-  narrow: Map<string, JsonLiteral[]>; // value-set narrowing：到達可能値集合（集合外の分岐/CSSを除去）
-  // monomorphization 用の形状割当ては別途 VariantPlan として持つ
-}
-
-// Engine への 2 つの入力フェーズ
-interface AnalyzeInput {
-  // フェーズ1：解析
-  files: Array<{ id: ComponentId; code: string; lang: 'js' | 'ts' }>;
-  edges: Array<{ from: ComponentId; to: ComponentId; props: CallSiteProps }>;
-  options: ShakerOptions;
-}
-interface TransformInput {
-  // フェーズ2：変換
-  file: { id: ComponentId; code: string; lang: 'js' | 'ts' };
-  plan: ComponentPlan;
-}
-interface TransformResult {
-  code: string; // スリム化した .svelte ソース
-  map: SourceMap; // shaken → original（デバッグ用）
-  emptiedImports: ComponentId[]; // 次の fixpoint ラウンドへのヒント
-  diagnostics: Diagnostic[];
-}
-```
-
-この IR が JSON シリアライズ可能であることが Rust 化（napi raw-transfer）を素直にする。
+AST は境界を通らない。Engine の中に留まるので、Vite や利用者の `svelte` が使うパーサと版をそろえる必要もない。
 
 ---
 
@@ -425,63 +379,42 @@ shake は「その値を渡す箇所はどこにもない」という負の情�
 
 ### 6.3 ソースマップ / プリプロセッサ順序 / TS
 
-- 我々は元 `.svelte` から **span を削除**する変換なので、magic-string で
-  `shaken → original` のマップを生成 → 下流 Svelte のマップと合成すれば元ソースでデバッグ可能。
-- **TS を保持**：`<script lang="ts">` の型注釈は消さず、dead code だけ削る
-  （`basic1` の期待出力も `lang="ts"` と `: { hasIcon: boolean }` を保持）。
-  → スクリプト解析は **TS 対応パーサ**で行う（OXC/rsvelte は TS ネイティブ、TS 経路が綺麗）。
+- 変換はソースの span を削除・置換するだけで、再印字しない。ただし **`shaken → original` のマップは未実装**で、
+  プラグインは「マップなし」を明示する空のマップを返す。
+- **TS を保持**：`<script lang="ts">` の型注釈は消さず、dead code だけ削る。
 - プリプロセッサの**後**、コンパイラの**直前**で動く。プリプロセッサが足したコールサイトも数えるためである。
 
-### 6.4 エンジン / パーサの自動選択
+### 6.4 エンジンの配布
 
-エンジンは 2 つある：
+同じ crate を 2 通りにビルドする。コードが同じなので、どちらが動いても出力は変わらない。
 
-- **ネイティブ（napi）Rust エンジン**：rsvelte で**プロセス内**パースし AST を Rust 側に保持する
-  （§6.5）。ホールプログラムの AST が境界を通らないので**圧倒的に速く、サイズ上限もない**。ただし
-  per-platform の prebuilt バイナリとして配布され、環境によってはロードできない。
-- **JS エンジン**：prebuilt バイナリを必要とせず、どの環境でも必ず動く。
+| ビルド | 使われる場面 | 配布 |
+| --- | --- | --- |
+| native（napi） | prebuilt のある環境 | `svelte-shaker-engine-scan-native`（optional dependency） |
+| WebAssembly | それ以外の環境とブラウザ | `svelte-shaker` に同梱（`dist/engine.wasm`） |
 
-`engine: 'auto'`（既定）は **ネイティブがロードできればそれを使い、不可なら JS** に載せる。
-`engine: 'rust'` はネイティブを強制する（ロードできなければ throw）。`engine: 'js'` は JS を強制する。
-両エンジンは byte 一致（差分テスト済み）なので、選択は**速度のみ**に効き**出荷物は変わらない**。
+native は別パッケージとして公開するので、手元には世代の違うものが入り得る。出力が変わり得るため、`engine_api_version` が
+一致しない native は使わず、WASM で動かす（`src/node-engine.ts`）。
 
-**`parser` は JS エンジンのパース実装のみを制御する**。ネイティブエンジンは常にプロセス内 rsvelte で
-パースするので `parser` は適用されない。既定は svelte/compiler（rsvelte パースは JS 経路では ~2倍
-遅いだけで下流の利得がない）。`parser: 'svelte'` は「svelte/compiler を使う」指定であり、rsvelte 専用の
-ネイティブエンジンはこれを尊重できないため**ネイティブを強制オフ**し、JS エンジンにフォールバックする。
-明示 `parser: 'rsvelte'` を指定して `@rsvelte/compiler` を読めなければ**黙ってフォールバックせず
-throw** する（マシン差で shake 結果が変わらないため。§6 の決定性方針。opt-out は `parser: 'svelte'`）。
+### 6.5 Session
 
-### 6.5 ネイティブ（napi）エンジン — Session プロトコル
+`ShakeSession` は 1 つのプログラムを保持し、JS とは小さな JSON だけをやり取りする。
 
-ネイティブエンジン（`engine-scan-native`、`src/native-engine.ts` が駆動）は、AST を一切境界に通さず
-**edits だけ**を返す常駐 Session 方式で動く。JS↔native の往復は「chatty protocol」——大きな AST では
-なく、ソース・解決済み edges・edits という小さなペイロードだけを渡す。
+1. **`load({ graph, preserved })`** — グラフを link し、全コンポーネントを並列に parse して保持する。読めないファイルは
+   `unparsed` として返し、そのファイルと、それが import するものは畳まない。
+2. **`shake({ mono, forceBail })`** — 解析、変換、特殊化を行う。出力を rsvelte で parse し直し、読めないものは元に戻して
+   やり直す。
+3. **`explain()`** — 変換せずに、prop について分かったことを返す。lint が使う。
 
-1. **`session.parse(files)`** — グラフの全コンポーネントを rsvelte で**一括・並列**パースし、AST を Session に
-   保持したまま、ファイルごとの結果を返す。rsvelte が読めないファイルが 1 つでもあれば throw し、JS エンジンに
-   切り替える（そのコールサイトを欠いたまま解析すると健全でないため）。
-2. **`session.shake({ edges, entries, escaped, mono, forceBail }, ownSize)`** — 保持済み AST 上で
-   ホールプログラムの shake + monomorphization を実行し `{ files, variants }` を返す。AST は境界を
-   通らず、JS へ戻るのは monomorphization の net-win gate が使う `ownSize`（svelte compile のバイト数）
-   コールバックだけ。
-3. **revert cascade** — 内側で rsvelte 再パースにより収束させ、**外側で svelte/compiler の最終検証
-   （権威）**を変更ファイルのみに掛けて、残った未パース出力を `forceBail` で差し戻す（`revert-cascade.ts`
-   を JS エンジンと共有）。有効なプログラムは外側 1 パスで収束する。
-
-出力は両エンジンとも byte 一致（`tests/native-engine.test.ts` がプラグイン経路 `shakeInputNative`
-を、`tests/native-full-shake.test.ts` が Session 直叩きを、それぞれ TS `svelteShakerWithMono` に対して
-mono on/off で固定）。エンジンコア（`shake_program_with_mono_value`）は svelte/compiler 形の Value(JSON)
-AST を消費する 1 実装で、ネイティブは rsvelte の `Root` を同じ Value 形へ直列化（`session.rs` の
-`root_to_ast_value`）してそのコアに渡す。テンプレートの binder /
-escape / dead-span 解析だけは Value から起こした型付き IR（`engine-rs/src/ir.rs`）を歩く（内部最適化。
-JS/CSS/shake は Value のまま）。
+最後に `src/engine.ts` が、変わったファイルを `svelte/compiler` で parse する。拒否されたら、そのコンポーネントを
+`forceBail` に加えて全体をやり直す。呼び出し側は「子がこの prop を宣言しない」前提で書き換わっているので、
+1 ファイルだけを戻すと壊れるためである。それでも収束しなければ何も変えない。
 
 ---
 
 ## 7. Engine 内部パイプライン（部分評価器の詳細）
 
-1 コンポーネントの変換（`Engine.transform`）：
+1 コンポーネントの変換（`engine-rs/src/transform.rs`）：
 
 ```
 parse（module script / instance script / template / style を AST 化）
@@ -502,7 +435,7 @@ DCE（副作用・リアクティビティを尊重）
   └ 未使用宣言・未使用 import を除去
   └ 死んだテンプレート分岐（{#if false} ブロック、到達不能 {:else}）を除去
         │
-emit：スリム化した Svelte ソース + sourcemap
+emit：スリム化した Svelte ソース
 ```
 
 これを **コンポーネント内でも不動点反復**（畳み込みが次の畳み込みを生む）。
@@ -531,219 +464,57 @@ emit：スリム化した Svelte ソース + sourcemap
 **CSS**：クラスの供給元がマークアップだけだと言えるときにのみルールを消す。`use:` / `{@attach}` が生きた要素に
 あれば、クラス集合は非有界とみなす。
 
-**実装手段の選択**：
-
-- **削除主体**なので magic-string による **AST ノード span のサージカル削除**が頑健
-  （整形を保ち、テキスト再構成の脆さがない）。
-- 式を**書き換える**畳み込み（`btn-{variant}` → `btn-primary`）は置換で対応。
-- Rust 版は rsvelte の AST を直接変換し `rsvelte_formatter` で再印字する経路も取れる
-  （printer ベース。§9）。
+**実装手段**：AST の span に対する削除と置換で行う。整形が保たれ、触っていない部分は byte 単位で変わらない。
+AST からの再印字は、rsvelte の printer が可逆でないため使わない。
 
 ---
 
-## 8. TypeScript 実装（第一段階）
+## 8. 公開 API
 
-既存スキャフォールド（pnpm workspace）を踏襲：
+| 入口 | 使う人 |
+| --- | --- |
+| `svelte-shaker/vite` | Vite と SvelteKit |
+| `svelte-shaker` の `shake(graph, options)` | Vite 以外の bundler、ブラウザ |
+| `svelte-shaker/lint` の `unpassedProps`、`svelte-shaker capture` | linter のルール |
 
-```
-packages/
-  svelte-shaker/                 … Engine（コア）。env 非依存
-    src/
-      parse/                     … svelte/compiler parse ラッパ（→将来 rsvelte）
-      analyze/                   … クロール収集物 → PropProfile → fixpoint
-      transform/                 … substitute / fold / dce / emit
-      ir.ts                      … §5.1 のデータ契約
-      engine.ts                  … analyze() / transform()
-  vite-plugin-svelte-shaker/     … Shell（Vite。enforce:'pre'、2 パス、HMR ポリシー）
-  example/                       … 動作確認・回帰フィクスチャ
-```
-
-- 第一段階は **unused-prop fold + constant fold**、`basic1` を緑にするところから。`svelte/compiler` の `parse` と
-  `zimmerframe` walk、`magic-string`、スクリプト解析に OXC（`oxc-parser` npm）/ TS を使う。
-- **既存 PoC（phase1/2/3）の扱い**：§9 で評価。core の素朴な土台としては有用だが、
-  本流は「直接 AST 部分評価器」に寄せる。
-
-### 8.1 プラグイン API
-
-オプションの一覧と意味は `src/vite.ts` の `ShakerOptions` と `docs/guide.md` を正とする。キー集合は閉じており、未知の
-キーや廃止したキーはビルド開始時に throw する。黙って無視すると、設定したはずのものが効かないままビルドが通る
+オプションの一覧と意味は `src/vite.ts` の `ShakerOptions` と [`guide.md`](./guide.md) を正とする。キー集合は閉じており、
+未知のキーや廃止したキーはビルド開始時に throw する。黙って無視すると、設定したはずのものが効かないままビルドが通る
 （`preserve` の綴り間違いなら、守りたかったコンポーネントが shake されて出荷される）。
 
-解析範囲を指定するオプションはない。範囲はビルドのグラフが決める。
-
-#### 8.1.1 `svelte-shaker/node` の走査フィルタ（`devOnly` / `exclude`）
-
-`svelte-shaker/node` は、Vite を使わないパイプラインがファイル走査で入力を組み立てるための補助である（プラグインは
-使わない）。走査には、出荷されないファイルを数えないための 2 つの述語を渡せる。
-
-- `compileDevOnly`：出荷されない**ソース**（テスト、mock、story）を glob で指定する。既定は規約に基づく狭い
-  パターンだけ。
-- `compileExclude`：**生成物**のディレクトリをプレフィックスで指定し、走査しない。
-
-どちらも**過剰指定は不健全側**に倒れる。該当ファイルのコールサイトが数えられなくなり、必要な prop が畳まれ得る。
-片方の走査だけに効くと取りこぼすので、`.svelte` の収集と escape スキャンには必ず同じ述語を渡す。
-
-**現状の実装サーフェス**（Vite `src/vite.ts`）：
-
-```ts
-// unused-prop fold / constant fold / value-set narrowing + monomorphization
-// （既定。monomorphization は net-win ゲートで肥大しないので既定 ON）
-shaker();
-
-// monomorphization を OFF（ビルドを速くする。圧縮率は少し落ちる）
-shaker({ monomorphize: false });
-
-// monomorphization を切らずにチューニング
-shaker({ monomorphize: { maxVariants: 16 } });
-shaker({ monomorphize: { minSavings: 0.15 } }); // >=15% 純減を要求
-
-// エンジン直叩き（Shell 非依存）
-import { svelteShakerWithMono } from 'svelte-shaker';
-const { files, mono } = await svelteShakerWithMono(
-  entries,
-  resolve,
-  readFile,
-  { enabled: true, maxVariants: 8, minSavings: 0 }, // 既定 enabled:false
-  (variantId) => `…`, // variant の import 先 specifier を組み立てる
-);
-// entries は net-win ゲートの到達ルート計算にも使われる（§3 monomorphization）。
-// mono.variants: id -> { code(residual), foldedProps } ／ mono.bindings: コールサイト割当て
-```
-
-`minSavings` は**実装済み**（既定 0＝厳密純減のみ。§3 monomorphization / §13.2 の測定ベース net-win ゲート）。monomorphization のサイズ
-ガードは **all-sites-or-nothing ＋ `Σ_spec < Σ_base * (1-minSavings)` ＋ dedup ＋ `maxVariants` cap**。
-
+解析範囲を指定するオプションはない。範囲はビルドのグラフが決める。`shake` は呼び出し側からグラフを受け取るので、
+import 先の書き漏らしを見つけたら throw する。欠けた利用箇所を「ない」とみなすと、必要なコードを消すためである。
 
 ---
 
-## 9. Rust（rsvelte / OXC）への移行戦略
+## 9. テスト
 
-rsvelte は **OXC フルスタック上の Svelte5 コンパイラ移植**で、shaker に必要な部品が既に揃う。
-エンジン境界（§5.1 IR）を最初から固定しておけば、Engine 実装だけを差し替えられる。
+- **golden fixture**（`tests/fixtures/**`）：入力と出力を byte 単位で固定する。
+- **差分 SSR**（`tests/diff.ts`）：shake の前後で server-render した HTML が一致することを確かめる。健全性の主な守り。
+- **corpus**（`tests/corpus.test.ts`）：fixture とリポジトリ内のアプリについて、特殊化まで含めた出力を snapshot で固定し、意図しない変化を検出する。
+- **グラフ**（`tests/call-graph.test.ts`、`tests/link.test.ts`）：ソースファイルからは見えない利用箇所を固定する。
+- **実アプリ**（`packages/e2e`）：Vite と SvelteKit のビルドで HTML の一致を確かめる。
 
-> **dev インクリメンタル DCE を最終ゴールに据えた移行計画**（バッチ境界化 → クエリ束化 → Rust 化 →
-> dev opt-in）の詳細マイルストーンは [`RUST-MIGRATION.md`](./RUST-MIGRATION.md)。以下の表は
-> その M3–M5 で差し替える Engine 部品の対応。
-
-| shaker が必要とする処理        | rsvelte / OXC の既存資産                                                         |
-| ------------------------------ | -------------------------------------------------------------------------------- |
-| Svelte ソースの高速パース      | rsvelte の Svelte AST（`crates/rsvelte_core/src/ast`：`template/js/css`）        |
-| use-def / スコープ / 参照解析  | `oxc_semantic`                                                                   |
-| 定数評価・畳み込み             | `oxc_ecmascript`（evaluate / constant folding）                                  |
-| script の DCE / minify 基盤    | OXC minifier（dead code elimination）                                            |
-| Svelte ソース再生成（printer） | `rsvelte_formatter`（`markup.rs` / `script.rs` / `style.rs` / `expression.rs`）  |
-| JS ↔ Rust の高速橋渡し        | rsvelte の **napi raw-transfer**（`napi_raw_parse.rs`：AST を 1 バッファで転送） |
-| Vite 統合の足場                | rsvelte の `vps`（vite-plugin-svelte 移植）を参考にできる                        |
-
-**移行の順序（ホットパスから）：**
-
-1. **パーサだけ Rust 化**：Shell/Engine は TS のまま、`parse` を rsvelte の napi に差し替え。
-   全ファイルを舐めるクロールが最も重いのでここが効く。
-2. **解析（PropProfile + fixpoint）を Rust 化**：グラフ計算を Rust に移し、Shell は
-   `this.resolve` の結果（解決済みパス）だけ渡す。モジュール解決は Vite 互換のため JS に残す。
-3. **変換（fold + DCE + emit）を Rust 化**：`oxc_ecmascript` + minifier + `rsvelte_formatter`。
-   ここで「magic-string サージカル削除（TS 版）」から「AST 変換 + printer 再印字（Rust 版）」へ
-   実装手段が自然に変わる。IR は不変なので Shell は無改修。
-
-> モジュール解決（`this.resolve`）と Vite フックは **JS に残す**のが正解。
-> エコシステム互換のため。Rust 化するのは「Svelte を理解する純粋計算」だけ。
+エンジンを使うテストは、CI で native と WASM の両方で走る（`SHAKER_TEST_ENGINE`）。
 
 ---
 
-## 10. 既存 PoC（phase1/2/3）の評価と推奨
+## 10. 検討して採らなかった方式
 
-現 PoC は **「Svelte テンプレートを擬似 JS に変換 → Rollup の JS tree-shaker → マーカー経由で
-Svelte に戻す」** 方式（`phase1`=擬似 JS 化、`phase2`=`rollup({treeshake})`、`phase3`=復元）。
+テンプレートを擬似 JS に変換し、Rollup の tree-shaker にかけ、マーカーを頼りに Svelte へ戻す方式を最初に試作した。
+成熟した到達可能性解析を再利用できるが、次の理由で採らなかった。
 
-- **良い洞察**：成熟した JS tree-shaker（Rollup）の到達可能性解析を再利用する発想。
-- **限界**：
-  - treeshake 後の **JS テキストから Svelte ソースをコメントマーカーで復元**するのが脆い
-    （整形・ネスト・`{#each}`/`{#await}`/`{#snippet}`/bind/CSS を正しく往復させづらい）。
-  - Rollup の DCE は「モジュール export 到達可能性 + 副作用」ベース。テンプレート制御フローを
-    JS にエンコードしないと畳めず、リアクティビティ（`$:`/runes）や `class:`/属性補間の意味論を
-    正確に表現しきれない。
-  - span マッピングの破綻リスク。
-
-**推奨**：本流は §7 の **直接 Svelte-AST 部分評価器**（OXC の定数評価・DCE を AST 上で使う）。
-PoC の「JS シャドウ」発想は捨てず、ただし **テキスト復元には使わない**。すなわち —
-_「コンポーネントを JS の liveness モデルに落として到達可能性/DCE を解き、その結果を
-元 AST のノード id 上の keep-set として引き戻し、出力は元 AST（printer / magic-string）から行う」_
-という **ハイブリッド**にすれば、JS 解析の恩恵を得つつテキスト再構成の脆さを排除できる。
-→ JS シャドウは「解析の補助」、元 AST が「真実の出力元」。
+- tree-shake 後の JS から Svelte ソースを復元するのが脆い（整形、`{#each}` / `{#await}` / `{#snippet}`、bind、CSS）。
+- Rollup の DCE は export の到達可能性と副作用に基づく。リアクティビティや `class:` の意味論を JS に写しきれない。
 
 ---
 
-## 11. 実装状況（IMPLEMENTATION STATUS）
+## 11. 残っていること
 
-> 本節は「設計（§1–§10, §12, §13）が現行コードでどこまで実装されたか」の正直な棚卸し。
-> 設計セクション自体は将来像も含むため残す。テスト全緑（`pnpm --filter svelte-shaker test`：
-> `eval` / `basic` / `shadow` / `probes2` / `css` / `vite` / `mono`）。
-
-### DONE（実装済み・テストで担保）
-
-- **M0｜骨格** ✅：IR 確定（§5.1 / `src/ir.ts`）。Engine（`src/{parse,analyze,eval,dead,transform,css,index}.ts`）/
-  Shell（`src/vite.ts`）分離。`basic1` を unused-prop fold / constant fold で
-  緑に（新既定＝署名まで縮める）。dev は素通し（`apply:'build'`）。
-- **M1｜実用 unused-prop fold / constant fold + 部分 bail** ✅：whole-program fixpoint カスケード（`analyze.ts` + `dead.ts` の単一述語
-  `decideChain`）、部分 bail フレームワーク（§4.1：spread 後勝ち・callee rest・`bind:`）、escape 解析
-  （`<svelte:component this={X}>` 等）と barrel/named import の完全 bail（§4.2）、shadowing/`{@debug}` ガード、
-  call-site 属性除去（副作用式は保持）、より広い fold（template ternary、文字列補間）。magic-string による
-  サージカル span 削除。
-- **M2｜value-set narrowing + 堅牢化** ✅：`multi`（値集合）抽象、到達不能な if/else-if アームの除去
-  （`eval.ts evaluateWithSets`、Kleene 三値・strict/loose 等価を区別）、**CSS 到達不能クラスルール除去**
-  （`css.ts`、shaker 独自の differentiator）。差分 SSR を健全性オラクルとする回帰（`tests/diff.ts`：
-  comment 除去・空白正規化した server-render HTML の同値）。CSS ベンチ（`tests/css.test.ts`：control は
-  `.btn-danger`/`.btn-ghost` を残すが shaken は除去）。adversarial soundness 群（`tests/{shadow,probes2}.test.ts`）。
-- **unused-prop fold / constant fold / value-set narrowing / monomorphization = Vite プラグインで
-  既定有効** ✅：§3 の表のとおり。既定で monomorphization まで ON（net-win ゲートで肥大しない）。
-  `monomorphize: false` で monomorphization OFF（ビルド速度トレードオフ）。
-- **M6｜コールサイト・モノモーフィズ（既定 ON、測定ベース net-win ゲート）** ✅：エンジン `src/mono.ts`
-  （生きたサイト × spread に上書きされ得ないリテラル prop のみ特殊化、residual は unused-prop fold /
-  constant fold / value-set narrowing と同一の
-  `shakeBody` で生成）＋仮想モジュール配線（`?shaker_variant=<n>`）＋ residual dedup。**「絶対に肥大しない」
-  ゲート**：(1) **all-sites-or-nothing**（子 C は全生サイトが非ベース residual のときだけ＝ベースを未参照化
-  できるときだけ候補）、(2) **whole-program live render グラフ**の到達性を `ownSize`（`compile({generate:
-'client'})` の `js.code.length`、メモ化）で測り、**`Σ_spec < Σ_base * (1 - minSavings)` の厳密純減のときだけ**
-  特殊化（§3 monomorphization / §13.2）。`maxVariants`（既定 8）超過の子は全サイト特殊化不能＝丸ごとベース維持。
-  `svelteShakerWithMono(entries, …)` に **entries を通して**到達ルートを計算（Shell が全 `.svelte` を渡すため
-  真の import グラフ根に絞る）。相関条件で Heavy をモジュールごと消す / 素のインライン variant を純減ゲートが
-  却下 / monomorphization OFF byte 一致 / 差分 SSR 等価 / dedup / all-sites cap / bail / e2e で
-  monomorphization バンドル ≤ value-set narrowing を
-  `tests/mono.test.ts` で担保。プラグインでは既定 ON（`shaker({ monomorphize: false })` で OFF）。エンジン API
-  `svelteShakerWithMono` は `{ enabled: true }` で有効化（既定 OFF）。
-- **Rust エンジン（ネイティブ chatty）** ✅：エンジンコア `engine-rs`（環境非依存、Value(JSON) AST を
-  消費、`shake_program_with_mono_value`）を napi フロントエンド `engine-scan-native` が rlib として
-  リンクして駆動する（§6.4 / §6.5）。常駐 `ShakeSession`（`parse` / `shake`）で AST を
-  境界に通さず edits だけ返す
-  （`src/native-engine.ts` の `shakeInputNative` が駆動し、`vite.ts` が `auto`/`rust` で選択）。
-  per-file の build_model / fixpoint(plans・usage・owner-env) / dead-span(IR) / reverse / phase1 /
-  parse+serialize は rayon で並列化。両エンジン byte 一致（`tests/{native-engine,native-full-shake}.test.ts`）。
-- **ネイティブエンジンの配布** ✅：`.github/workflows/prebuild-native-scanner.yml` が
-  `svelte-shaker-engine-scan-native` を darwin-x64/darwin-arm64/linux-x64/linux-arm64/win32-x64 の
-  per-platform prebuilt `.node`（`@napi-rs/cli`）としてビルドし、単一パッケージに全バイナリを同梱して npm
-  Trusted Publishing（OIDC、トークンレス）で公開する。`packages/svelte-shaker/package.json` の
-  `optionalDependencies` がこのパッケージを配線済みで、ローダ（`engine-scan-native/index.cjs`）が
-  published `.node` を解決する。バイナリが存在しない環境（未対応プラットフォーム、インストール失敗等）では
-  `tryLoadNativeEngine` が null を返し JS エンジンに自動フォールバックする（挙動は byte 一致）。
-
-### REMAINING（未実装・後続）
-
-- **escapeScan の native 化**：非 `.svelte` の `.ts`/`.js` モジュール import 抽出を native 化する案は
-  ROI 不足でバックログ（~0.3s、新規 native 能力が必要）。1s の最終詰めで必要になれば escaped byte 等価
-  pin 付きで再評価。
-
-- **monomorphization フォローアップ**：測定ベースの **net-win ゲート（all-sites-or-nothing ＋ `Σ_spec < Σ_base * (1-minSavings)`）
-  は実装済み**。残りは (a) candidate 同士の**相互作用**を含めた厳密最適抽出（§13.2 の e-graph / ILP。現状は各
-  candidate を独立にベース比較＝健全だが大域最適ではない）、(b) gzip 後サイズや共有チャンク粒度を考慮した
-  コストモデル。（`exclude` は実装済み、`unsafe` は不採用、`report` は `verbose` に改名の上で実装済み — §8.1 参照）
-- **M3 残**：大規模デザインシステムでのベンチ、`svelte-package` 配布ライブラリでの実測、CI での
-  「shake 有/無の prod ビルド同値」回帰の常設。
-- **M4｜Rust 化①**：パーサを rsvelte（OXC）napi に差し替え（§9-1）。**未着手**（Vite プラグインの既定 parse は
-  M3 の rsvelte native parser 経路＝`parser:'rsvelte'`（PR12 で既定化・必須 peer）。環境フリー API とブラウザ
-  playground は native バイナリを要求できないため `svelte/compiler` のまま）。
-- **M5｜Rust 化②③**：解析・変換を Rust（OXC + `rsvelte_formatter`）へ（§9-2/3）。**未着手**。
-- **value-set narrowing 高度化**：TS union literal 型からの値集合 seed・オブジェクトマップキー除去・§13 のフル
-  IDE/SCCP/CFA（§12-8：縮約版の範囲確定が未決）。
+- **型付き AST**：エンジンは rsvelte の AST を JSON の値に変換して歩いている。型付きのまま扱えば速くなる。
+- **ソースマップ**（§6.3）。
+- **特殊化の大域最適化**：いまは候補を 1 つずつ特殊化なしと比べる。候補どうしの相互作用や gzip 後のサイズは見ない
+  （§13.2）。
+- **値集合の高度化**：TS の union 型からの初期値、オブジェクトマップのキー除去、§13 の解析の残り。
 
 ---
 
@@ -847,8 +618,7 @@ _「コンポーネントを JS の liveness モデルに落として到達可�
 ちょうど 1 の名前だけ許す）、**`$derived` / `$props` / 他 rune は対象外**、**`export const` は解析グラフ外
 から到達可能なので除外**。`scriptConstEnv` は plan 非依存の静的事実なので不動点の外で 1 回だけ計算し、
 owner が bail していても子への forwarding には使える（bail は owner 自身の prop 可観測性の話で、
-owner が渡す定数の真実性は変えない）。JS / ネイティブ Rust 両エンジンが同一セマンティクスで実装し
-byte 一致を保つ。
+owner が渡す定数の真実性は変えない）。
 
 ### 参考文献
 

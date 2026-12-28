@@ -3,7 +3,7 @@ name = "svelte-shaker-engine"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "Analysis + transform core for svelte-shaker (docs/RUST-MIGRATION.md M4+). Self-contained: analyzes a Svelte AST passed as JSON; no rsvelte build dependency. Linked as an rlib by engine-scan-native."
+description = "Analysis + transform core for svelte-shaker (docs/ARCHITECTURE.md §5). Self-contained: analyzes a Svelte AST passed as JSON; no rsvelte build dependency. Linked as an rlib by engine-scan-native."
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }

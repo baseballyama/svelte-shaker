@@ -5,6 +5,7 @@
 - [Options](#options)
 - [When code is left alone](#when-code-is-left-alone)
 - [Limitations](#limitations)
+- [In a linter](#in-a-linter)
 - [Without Vite](#without-vite)
 
 ## What is removed
@@ -60,8 +61,6 @@ shaker({
 | `preserve`     | `[]`     | Component files, or directories of them, whose props stay as written. Paths, not globs. Use it to find out whether a problem comes from the shaker. An entry that matches nothing prints a warning. |
 | `monomorphize` | `true`   | Make specialized copies of a component where that shrinks the total. `false` builds faster.              |
 | `verbose`      | `false`  | Print the size of each file before and after.                                                            |
-| `engine`       | `'auto'` | `'rust'`, `'js'`, or Rust if a binary exists for your platform. The output is the same; Rust is faster.   |
-| `parser`       | unset    | Parser of the JS engine: `'svelte'` or `'rsvelte'`. Setting `'svelte'` also turns the Rust engine off.    |
 
 `monomorphize` takes an object to tune it:
 
@@ -90,10 +89,63 @@ Otherwise the code stays. Common reasons:
   different moment
   ([details](https://github.com/baseballyama/svelte-shaker/blob/main/docs/ARCHITECTURE.md)).
 
+## In a linter
+
+`svelte-shaker/lint` tells a lint rule which props nothing in the app passes:
+
+```ts
+import { unpassedProps } from 'svelte-shaker/lint';
+
+unpassedProps('/app/src/lib/Button.svelte', source); // ['icon', 'loading']
+```
+
+It reads what the last build recorded, so build the app once, or record without building:
+
+```sh
+npx svelte-shaker capture   # takes --config and --mode, like vite build
+```
+
+- `null` means nothing is recorded yet.
+- Edits since then are taken into account. Where they cannot be followed, such as an import
+  through a new alias, the result is `[]` until you capture again.
+- Capture again after you update dependencies.
+- If you set Vite's `cacheDir`, or lint a package outside the app, pass `{ cacheDir }`.
+
 ## Without Vite
 
-`svelte-shaker` exports the engine, which touches neither the file system nor Node, and
-`svelte-shaker/node` adds helpers for files. In a Rollup plugin, return the shaken source
-from `transform`; for specialized copies, also answer `?shaker_variant` requests in
-`resolveId` and `load`. You decide what the engine sees, so it is up to you to include
-every use of a component.
+For another bundler, or the browser, give `shake` every module that leads to a component:
+
+```ts
+import { shake } from 'svelte-shaker';
+
+const { files } = await shake({
+  modules: [
+    {
+      id: '/app/main.ts',
+      kind: 'js',
+      code: `import App from './App.svelte'; mount(App, { target });`,
+      imports: { './App.svelte': '/app/App.svelte' },
+      entry: true,
+    },
+    {
+      id: '/app/App.svelte',
+      kind: 'svelte',
+      code: '…', // preprocessed, as the Svelte compiler would get it
+      imports: { './Button.svelte': '/app/Button.svelte', 'some-package': null },
+    },
+    // …
+  ],
+});
+// files['/app/Button.svelte'] is the source to compile
+```
+
+`imports` says what each specifier resolves to: a module of the graph, or `null` if no
+component can be reached through it. A missing entry is an error. **A module you leave out is
+not**, and whatever only it needs may be removed.
+
+| Option         | Default | What it does                                                                                     |
+| -------------- | ------- | ------------------------------------------------------------------------------------------------ |
+| `preserve`     | `[]`    | Ids of components whose props stay as written.                                                   |
+| `monomorphize` | `false` | As in the plugin. You then have to serve each of the returned `variants` under its `specifier`.  |
+
+`kept` in the result says why the props of a component were left alone.
