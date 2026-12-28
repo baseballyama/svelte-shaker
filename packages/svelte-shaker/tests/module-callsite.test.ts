@@ -1,14 +1,10 @@
-import { afterAll, describe, expect, it } from 'vitest';
-import { svelteShaker } from '../src/index';
-import { findNeverPassedProps } from '../src/analyze';
-import { buildAnalyzeInput } from '../src/crawl';
-import type { ReadFile, Resolve } from '../src/crawl';
+import { describe, expect, it } from 'vitest';
+import { analyze, svelteShaker, type ReadFile, type Resolve } from './engine';
 import { renderHtml } from './diff';
 
 // A component consumed BOTH from a `.svelte` template (which omits `p`) AND from a
-// `.ts` module (`mount(Widget, { props: { p: true } })`).  The shaker's crawl only
-// parses `.svelte`, so the `.ts` call site is invisible: without the module-escape
-// mechanism it (unsoundly) concludes `p` is never passed and folds it to its default.
+// `.ts` module (`mount(Widget, { props: { p: true } })`), whose call site the engine does
+// not read: it has to leave the component alone instead of folding `p` to its default.
 const WIDGET = [
   '<script lang="ts">',
   '  let { p = false }: { p?: boolean } = $props();',
@@ -42,24 +38,13 @@ const resolve: Resolve = (source, importer) =>
   source.startsWith('.') ? new URL(source, `file://${importer}`).pathname : null;
 const readFile: ReadFile = (id) => FILES[id]!;
 
-afterAll(() => {
-  /* no temp dirs of our own */
-});
-
 describe('non-.svelte module (.ts/.js) call sites — soundness', () => {
-  // Documents the hole: crawling only `.svelte`, the shaker over-folds `p`.  This
-  // is the exact unsoundness Phase 1b closes by scanning `main.ts`.
   it('marking the component as module-escaped keeps `p` (matches the `.ts` consumer)', async () => {
-    // The 5th argument is the module-escape set (Phase 1b): the ids of components
-    // with consumers the `.svelte` crawl cannot see (`main.ts` here).  Without it
-    // the shaker folds `p` to its default and drops the branch — unsound.
-    const shaken = await svelteShaker(
-      ['/App.svelte', '/Widget.svelte'],
-      resolve,
-      readFile,
-      undefined,
-      ['/Widget.svelte'],
-    );
+    // The last argument names the components to preserve.  Without it the shaker folds
+    // `p` to its default and drops the branch — unsound.
+    const shaken = await svelteShaker(['/App.svelte', '/Widget.svelte'], resolve, readFile, [
+      '/Widget.svelte',
+    ]);
     const widget = shaken['/Widget.svelte']!;
 
     // The sound result: `p` is preserved, so `mount(Widget, { props: { p: true } })`
@@ -71,12 +56,10 @@ describe('non-.svelte module (.ts/.js) call sites — soundness', () => {
     expect(before).toContain('P BRANCH');
   });
 
-  it('findNeverPassedProps does not over-report a prop passed only from a `.ts` module', async () => {
-    const input = await buildAnalyzeInput(['/App.svelte', '/Widget.svelte'], resolve, readFile);
-    const withModuleEscape = { ...input, escaped: ['/Widget.svelte'] };
-    const map = findNeverPassedProps(withModuleEscape);
-    // `p` IS passed — by `main.ts` — so it must not be flagged as never-passed.
-    expect(map.get('/Widget.svelte')).toBeUndefined();
+  it('does not report a prop passed only from a `.ts` module as never passed', async () => {
+    const { plans } = await analyze(['/App.svelte', '/main.ts'], resolve, readFile);
+    // `p` IS passed — by `main.ts`.
+    expect(plans.get('/Widget.svelte')!.neverPassed).toEqual([]);
   });
 
   // Guards the interaction with interprocedural pass-through (docs §13.1): a folded
@@ -103,7 +86,7 @@ describe('non-.svelte module (.ts/.js) call sites — soundness', () => {
 
     // Escaping `Mid` bails it, so `v` is neither folded nor propagated: `Leaf.label`
     // stays dynamic and its branch survives.  The escape reaches past the seam.
-    const escaped = await svelteShaker(entries, resolve, read, undefined, ['/Mid.svelte']);
+    const escaped = await svelteShaker(entries, resolve, read, ['/Mid.svelte']);
     expect(escaped['/Leaf.svelte']).toContain('label ===');
   });
 
@@ -126,7 +109,7 @@ describe('non-.svelte module (.ts/.js) call sites — soundness', () => {
     expect(plain['/App.svelte']).not.toContain('q={1}');
 
     // Escaped: the child is bailed, so it and the inputs feeding it are untouched.
-    const escaped = await svelteShaker(entries, resolve, read, undefined, ['/Child.svelte']);
+    const escaped = await svelteShaker(entries, resolve, read, ['/Child.svelte']);
     expect(escaped['/Child.svelte']).toBe(child);
     expect(escaped['/App.svelte']).toContain('q={1}');
   });

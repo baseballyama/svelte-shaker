@@ -1,24 +1,17 @@
 //! What the napi addon exports (`index.d.ts`).
 //!
-//! `catch_unwind` on every call: a panic becomes a JS exception, which the plugin falls
-//! back on, instead of ending the Node process.
+//! `catch_unwind` on every call: a panic becomes a JS exception, which the plugin can
+//! recover from, instead of ending the Node process.
 
 use napi_derive::napi;
 
-/// The native-engine compatibility generation. The JS loader
-/// (`tryLoadNativeEngine`) checks this so an independently published, version-skewed
-/// prebuilt is REJECTED (→ fall back to the JS engine) rather than silently diverging
-/// or being mis-called. Bump this whenever the exported API OR transform semantics
-/// make an older binary incompatible with the current JS engine.
-/// `engineApiVersion` on the JS side (napi camel-cases it).
+/// Which generation of this API the addon speaks (`engineApiVersion`).  It is published
+/// apart from the plugin, which refuses one of another generation (`src/node-engine.ts`).
+/// Bump it whenever the API or the output changes in a way that makes an older addon
+/// disagree with the plugin.
 #[napi]
 pub fn engine_api_version() -> u32 {
-    5
-}
-
-#[napi(catch_unwind)]
-pub fn link_graph(input_json: String) -> napi::Result<String> {
-    crate::link_graph(&input_json).map_err(napi::Error::from_reason)
+    6
 }
 
 #[napi(catch_unwind)]
@@ -37,12 +30,17 @@ impl ShakeSession {
     }
 
     #[napi(catch_unwind)]
-    pub fn parse(&mut self, input_json: String) -> napi::Result<String> {
-        self.0.parse(&input_json).map_err(napi::Error::from_reason)
+    pub fn load(&mut self, input_json: String) -> napi::Result<String> {
+        self.0.load(&input_json).map_err(napi::Error::from_reason)
     }
 
     #[napi(catch_unwind)]
-    pub fn shake(&self, config_json: String) -> napi::Result<String> {
-        self.0.shake(&config_json).map_err(napi::Error::from_reason)
+    pub fn shake(&self, options_json: String) -> napi::Result<String> {
+        self.0.shake(&options_json).map_err(napi::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn explain(&self) -> napi::Result<String> {
+        self.0.explain().map_err(napi::Error::from_reason)
     }
 }

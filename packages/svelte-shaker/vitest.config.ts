@@ -9,6 +9,7 @@ export default defineConfig({
   test: {
     testTimeout: 30_000,
     hookTimeout: 30_000,
+    setupFiles: ['./tests/pin-engine.ts'],
     // `engine-scan-native/.rsvelte-src` is a git-ignored local checkout used to
     // build the native scanner; its own test suites must not run as ours.
     exclude: [...defaultExclude, 'engine-scan-native/.rsvelte-src/**'],

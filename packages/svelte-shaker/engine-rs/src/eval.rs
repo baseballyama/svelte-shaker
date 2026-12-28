@@ -1,15 +1,14 @@
-//! Constant evaluator + value-set narrowing predicate, ported faithfully from
-//! `src/eval.ts`. A total (never-panicking) over-approximation: anything it
-//! cannot prove is `None`. The boolean results must be SOUND — `evaluate_with_sets`
-//! returns a known value only when it holds for every value in every set var's
-//! reachable set (docs/ARCHITECTURE.md §3, §13).
+//! Constant evaluator + value-set narrowing predicate. A total (never-panicking)
+//! over-approximation: anything it cannot prove is `None`. The boolean results must
+//! be SOUND — `evaluate_with_sets` returns a known value only when it holds for every
+//! value in every set var's reachable set (docs/ARCHITECTURE.md §3, §13).
 
 use crate::ast::unwrap_ts_assertions;
 use serde_json::Value;
 use hashbrown::HashMap;
 use std::mem::discriminant;
 
-/// A statically-known literal (the Rust counterpart of `ir.ts` `Literal`).
+/// A statically-known literal.
 /// `Undefined` is distinct from `Null` and cannot round-trip through JSON, so the
 /// env is always built engine-internally.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,15 +22,17 @@ pub enum Literal {
 
 impl Literal {
     /// Read a literal off a `Literal` AST node (never `undefined` — source has no
-    /// `undefined` literal; that is the `undefined` identifier). The whole node is
-    /// taken (not just its `value`) so a numeric literal can be re-parsed from its
-    /// verbatim `raw` source (see `parse_number_literal`).
+    /// `undefined` literal; that is the `undefined` identifier). This is the only door
+    /// through which a parsed value enters the engine.
+    ///
+    /// JSON has no form for the value of `/x/g` or `1n`, so those arrive as `null`, which
+    /// only `raw` tells apart from a `null` in the source.
     pub fn from_node(node: &Value) -> Option<Literal> {
         match node.get("value")? {
             Value::String(s) => Some(Literal::Str(s.clone())),
             Value::Number(n) => Some(Literal::Num(parse_number_literal(node, n)?)),
             Value::Bool(b) => Some(Literal::Bool(*b)),
-            Value::Null => Some(Literal::Null),
+            Value::Null if node.get("raw").and_then(Value::as_str) == Some("null") => Some(Literal::Null),
             _ => None,
         }
     }
@@ -76,15 +77,13 @@ impl Literal {
         }
     }
 
-    /// Source text to substitute for a folded reference (`literalSource` in
-    /// transform.ts): `undefined`/`null`/`true`/`false` verbatim, numbers via JS
-    /// `toString`, strings JSON-quoted.
+    /// Source text to substitute for a folded reference.
     pub fn to_source(&self) -> String {
         match self {
             Literal::Undefined => "undefined".to_string(),
             Literal::Null => "null".to_string(),
             Literal::Bool(b) => b.to_string(),
-            Literal::Num(n) => js_number_to_string(*n),
+            Literal::Num(n) => number_source(*n),
             Literal::Str(s) => serde_json::to_string(s).unwrap_or_else(|_| format!("{s:?}")),
         }
     }
@@ -102,11 +101,11 @@ impl Literal {
 ///
 /// serde_json's float parser is NOT always correctly rounded: for a decimal
 /// literal needing >17 significant digits it can land on the f64 *neighbouring*
-/// the correctly-rounded value (issue #178 — e.g. `123456789012345680000` parses
-/// one ULP low). That wrong neighbour then prints (via `ryu-js`) as a different
-/// decimal than JS `Number` produces, breaking the 3-engine byte-identity
-/// invariant. Rust's `str::parse::<f64>` IS correctly rounded (round-to-nearest,
-/// ties-to-even — same as JS `Number`), so re-parsing the source token fixes it.
+/// the correctly-rounded value (e.g. `123456789012345680000` parses one ULP low).
+/// That wrong neighbour then prints (via `ryu-js`) as a different decimal than JS
+/// `Number` produces, so the folded text would not denote the source's value. Rust's
+/// `str::parse::<f64>` IS correctly rounded (round-to-nearest, ties-to-even — same as
+/// JS `Number`), so re-parsing the source token fixes it.
 ///
 /// `raw` is the literal's exact source. Numeric separators (`1_000`) are stripped
 /// (Rust's parser rejects `_`, JS ignores them). Non-decimal forms — `0x`/`0o`/
@@ -183,9 +182,23 @@ fn parse_radix_to_f64(digits: &str, radix: u32) -> f64 {
     }
 }
 
+/// `Infinity` and `NaN` are written as arithmetic, because the text lands in a scope where
+/// a local of that name would capture it.
+fn number_source(n: f64) -> String {
+    if n.is_nan() {
+        "(0/0)".to_string()
+    } else if n.is_infinite() {
+        if n > 0.0 { "(1/0)" } else { "(-1/0)" }.to_string()
+    } else if n == 0.0 && n.is_sign_negative() {
+        "-0".to_string()
+    } else {
+        js_number_to_string(n)
+    }
+}
+
 impl Literal {
-    /// Whether the value has a source form that reads back as itself; `-0` prints as
-    /// `0`. Mirrors `isFoldableValue` in ir.ts.
+    /// Whether the value may stand in the source as a constant.  The Svelte compiler folds
+    /// the expression around a `-0` and loses its sign, so that one may not.
     pub(crate) fn is_foldable(&self) -> bool {
         !matches!(self, Literal::Num(n) if *n == 0.0 && n.is_sign_negative())
     }
@@ -243,7 +256,7 @@ fn type_of(node: &Value) -> &str {
 }
 
 /// Evaluate an ESTree expression against `env`, returning the proven literal or
-/// `None`. Mirrors `evaluate` in eval.ts.
+/// `None`.
 pub fn evaluate(node: &Value, env: &Env) -> Option<Literal> {
     let node = unwrap_ts_assertions(node);
     if !node.is_object() {
@@ -360,7 +373,7 @@ fn relational(l: &Literal, r: &Literal, want: impl Fn(std::cmp::Ordering) -> boo
 
 // ---- value-set narrowing (Kleene three-valued) — `None` means "unknown / keep" ----
 
-/// Sound set-aware predicate (`evaluateWithSets`): a known value ONLY when the
+/// Sound set-aware predicate (`evaluate_with_sets`): a known value ONLY when the
 /// boolean holds for the whole reachable set.
 pub fn evaluate_with_sets(node: &Value, const_env: &Env, set_env: &SetEnv) -> Option<Literal> {
     let env = with_singleton_sets(const_env, set_env);
@@ -373,7 +386,7 @@ pub fn evaluate_with_sets(node: &Value, const_env: &Env, set_env: &SetEnv) -> Op
 /// `const_env` plus every one-value set as a constant. Such a set is a constant the
 /// plan may not substitute (a fold demoted because the prop is read implicitly —
 /// see `prune_implicitly_read_folds`); it must decide every branch the constant
-/// would, or demoting it would shrink the dead spans. Mirrors `withSingletonSets`.
+/// would, or demoting it would shrink the dead spans.
 fn with_singleton_sets<'a>(const_env: &'a Env, set_env: &SetEnv) -> std::borrow::Cow<'a, Env> {
     let mut merged: Option<Env> = None;
     for (name, set) in set_env {
@@ -450,8 +463,8 @@ fn equality_tri(left: &Value, right: &Value, const_env: &Env, set_env: &SetEnv, 
 }
 
 /// The reachable value set for `node` if it is a bare set-var identifier, else
-/// `None`.  Shared with the interprocedural set pass-through (props.rs) so both
-/// decide "bare owner-prop reference" identically.  Mirrors `setVar` in eval.ts.
+/// `None`.  Shared with the CSS class enumeration (css.rs) and the interprocedural set
+/// pass-through (props.rs) so all decide "bare owner-prop reference" identically.
 pub(crate) fn set_var<'a>(node: &Value, set_env: &'a SetEnv) -> Option<&'a Vec<Literal>> {
     // A `variant as const` / `variant!` reference is still a bare read of
     // `variant` (the assertion erases at runtime), so it narrows like the
@@ -611,7 +624,7 @@ mod tests {
             json!({"type":"Literal","value":2}),
         );
         assert_eq!(bool_of(evaluate_with_sets(&e, &Env::new(), &variant)), Some(true));
-        // size === 'lg' with size:'lg' in constEnv
+        // size === 'lg' with size:'lg' in const_env
         let mut env = Env::new();
         env.insert("size".into(), Literal::Str("lg".into()));
         assert_eq!(
@@ -642,7 +655,7 @@ mod tests {
 
     #[test]
     fn evaluate_reads_through_ts_assertions() {
-        // `'chips' as const` folds to the literal (issue #150).
+                // `'chips' as const` folds to the literal.
         assert_eq!(evaluate(&ts_as(lit_str("chips")), &Env::new()), Some(Literal::Str("chips".into())));
         // `x!` folds through the env.
         let mut env = Env::new();
@@ -697,8 +710,8 @@ mod tests {
 
     #[test]
     fn number_literal_reparsed_from_raw_is_correctly_rounded() {
-        // serde_json mis-rounds this >17-significant-digit integer literal by one
-        // ULP (issue #178): its `value` decodes to the neighbouring f64. The
+                // serde_json mis-rounds this >17-significant-digit integer literal by one
+                // ULP: its `value` decodes to the neighbouring f64. The
         // literal node carries the verbatim `raw`, so `from_node` re-parses it with
         // Rust's correctly-rounded `str::parse` and recovers the exact f64 JS
         // `Number("123456789012345680000")` produces.

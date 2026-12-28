@@ -5,18 +5,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { build, type Rollup } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { shaker } from '../src/vite';
-import { analyze } from '../src/analyze';
-import { monomorphize } from '../src/mono';
-import { svelteShakerWithMono, svelteShaker } from '../src/index';
-import { tryLoadRsvelteOwnSize } from '../src/rsvelte-parse';
-import { assertCompiles, cleanTmp, renderGraphHtml } from './diff';
+import { analyze, shakeApp, svelteShaker } from './engine';
+import { assertCompiles, assertSameApp, cleanTmp } from './diff';
 import { memGraph } from './mem-graph';
-
-// The monomorphization net-win gate's size proxy — rsvelte's client codegen, the same
-// proxy the plugin injects and the native engine computes in-process. Without it the
-// gate can't measure and declines every child, so the specialization tests below pass
-// it explicitly (matching production).
-const ownSize = tryLoadRsvelteOwnSize() ?? ((): number | null => null);
 
 afterAll(() => cleanTmp());
 
@@ -37,8 +28,6 @@ afterAll(() => cleanTmp());
 // SAME observable HTML as the base component for the value occurring at its site;
 // declining to specialize (the conservative bail) is also always correct.
 // ----------------------------------------------------------------------
-
-const ON = { enabled: true, maxVariants: 8, minSavings: 0 } as const;
 
 // ----------------------------------------------------------------------
 // THE CORRELATED-CONDITION CASE (the win monomorphization exists for).
@@ -66,24 +55,6 @@ const CORRELATED_FILES: Record<string, string> = {
   '/Heavy.svelte': `<script>\n  let { n = 0 } = $props();\n</script>\n${HEAVY_BODY}\n`,
 };
 
-describe('monomorphization / off-by-default + byte-identical (the contract)', () => {
-  it('OFF by default: no variants, no bindings, base output byte-identical', async () => {
-    const { resolve, readFile } = memGraph(CORRELATED_FILES);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
-
-    // Default options -> disabled.
-    const res = monomorphize(models, plans);
-    expect(res.variants.size).toBe(0);
-    expect(res.bindings.length).toBe(0);
-
-    // With monomorphization off, the wired output equals the plain shaker output byte-for-byte.
-    const base = await svelteShaker('/App.svelte', resolve, readFile);
-    const withMono = await svelteShakerWithMono('/App.svelte', resolve, readFile);
-    expect(withMono.files).toEqual(base);
-    expect(withMono.mono.variants.size).toBe(0);
-  });
-});
-
 describe('monomorphization / correlated condition (C IS specialized, Heavy removed)', () => {
   it('constant fold / value-set narrowing keep `<Heavy/>`: the correlated `{#if}` cannot be narrowed away', async () => {
     const { resolve, readFile } = memGraph(CORRELATED_FILES);
@@ -102,46 +73,25 @@ describe('monomorphization / correlated condition (C IS specialized, Heavy remov
 
   it('monomorphization specializes Child: every variant drops `<Heavy/>` (net win)', async () => {
     const { resolve, readFile } = memGraph(CORRELATED_FILES);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
-    const res = monomorphize(models, plans, ON, '/App.svelte', ownSize);
+    const { files, variants } = await shakeApp('/App.svelte', resolve, readFile, true);
 
-    // Both live Child sites are specialized (all-sites-or-nothing satisfied).
-    expect(res.bindings.length).toBe(2);
-    expect(res.bindings.every((b) => b.childId === '/Child.svelte')).toBe(true);
+    // Both Child sites are specialized, and share a copy because they leave the same code.
+    expect(Object.keys(variants)).toEqual(['/Child.svelte?shaker_variant=0']);
+    expect(files['/App.svelte']).not.toContain('<Child ');
 
     // No variant renders `<Heavy/>` (the correlated branch folded false in each).
-    for (const v of res.variants.values()) {
-      expect(v.code).not.toContain('<Heavy');
-      expect(v.code).not.toMatch(/\{#if/);
-      assertCompiles(v.code, 'Child.svelte');
+    for (const code of Object.values(variants)) {
+      expect(code).not.toContain('<Heavy');
+      expect(code).not.toMatch(/\{#if/);
+      assertCompiles(code, 'Child.svelte');
     }
   });
 
-  it('soundness: each variant renders identically to base Child for its (a,b)', async () => {
+  it('soundness: the app renders identically with its specialized copies', async () => {
     const { resolve, readFile } = memGraph(CORRELATED_FILES);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
-    const res = monomorphize(models, plans, ON, '/App.svelte', ownSize);
-
-    const deps = { './Heavy.svelte': CORRELATED_FILES['/Heavy.svelte']! };
-    for (const b of res.bindings) {
-      const a = b.foldedProps.get('a');
-      const bb = b.foldedProps.get('b');
-      const variant = res.variants.get(b.variantId)!;
-      const before = await renderGraphHtml(
-        {
-          specifier: './Child.svelte',
-          source: CORRELATED_FILES['/Child.svelte']!,
-        },
-        deps,
-        { a, b: bb },
-      );
-      const after = await renderGraphHtml(
-        { specifier: './Child.svelte', source: variant.code },
-        deps,
-        {},
-      );
-      expect(after, `a=${a} b=${bb}`).toBe(before);
-    }
+    const out = await shakeApp('/App.svelte', resolve, readFile, true);
+    expect(Object.keys(out.variants)).toHaveLength(1);
+    await assertSameApp(CORRELATED_FILES, out);
   });
 
   it('plain inline variants with no module elimination DECLINE (gate guards bloat)', async () => {
@@ -160,7 +110,7 @@ describe('monomorphization / correlated condition (C IS specialized, Heavy remov
         `{#if variant === 'danger'}<strong>D</strong>{:else if variant === 'primary'}<b>P</b>{:else}<i>S</i>{/if}\n`,
     };
     const { resolve, readFile } = memGraph(files);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
+    const { plans } = await analyze('/App.svelte', resolve, readFile);
 
     // value-set narrowing cannot remove any arm app-wide (all three values occur).
     expect([...(plans.get('/Btn.svelte')!.narrow.get('variant') ?? [])].sort()).toEqual([
@@ -169,23 +119,11 @@ describe('monomorphization / correlated condition (C IS specialized, Heavy remov
       'secondary',
     ]);
 
-    const res = monomorphize(models, plans, ON, '/App.svelte', ownSize);
-    expect(res.variants.size).toBe(0); // declined: specializing would bloat
-    expect(res.bindings.length).toBe(0);
+    const out = await shakeApp('/App.svelte', resolve, readFile, true);
+    expect(out.variants).toEqual({}); // declined: specializing would bloat
 
     // And the wired output is byte-identical to the plain value-set narrowing shake.
-    const base = await svelteShaker('/App.svelte', resolve, readFile);
-    const withMono = await svelteShakerWithMono(
-      '/App.svelte',
-      resolve,
-      readFile,
-      ON,
-      (id) => id,
-      undefined,
-      undefined,
-      ownSize,
-    );
-    expect(withMono.files).toEqual(base);
+    expect(out.files).toEqual(await svelteShaker('/App.svelte', resolve, readFile));
   });
 });
 
@@ -202,10 +140,8 @@ describe('monomorphization / all-sites-or-nothing gate', () => {
       '/Heavy.svelte': CORRELATED_FILES['/Heavy.svelte']!,
     };
     const { resolve, readFile } = memGraph(files);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
-    const res = monomorphize(models, plans, ON, '/App.svelte', ownSize);
-    expect(res.variants.size).toBe(0);
-    expect(res.bindings.length).toBe(0);
+    const { variants } = await shakeApp('/App.svelte', resolve, readFile, true);
+    expect(variants).toEqual({});
   });
 
   it('maxVariants exceeded => child keeps the base entirely (no partial split)', async () => {
@@ -221,10 +157,8 @@ describe('monomorphization / all-sites-or-nothing gate', () => {
       '/Heavy.svelte': CORRELATED_FILES['/Heavy.svelte']!,
     };
     const { resolve, readFile } = memGraph(files);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
-    const res = monomorphize(models, plans, { ...ON, maxVariants: 2 });
-    expect(res.variants.size).toBe(0);
-    expect(res.bindings.length).toBe(0);
+    const { variants } = await shakeApp('/App.svelte', resolve, readFile, { maxVariants: 2 });
+    expect(variants).toEqual({});
   });
 
   it('nested specialization is declined (a candidate owner of a candidate child)', async () => {
@@ -246,11 +180,9 @@ describe('monomorphization / all-sites-or-nothing gate', () => {
       '/Heavy.svelte': CORRELATED_FILES['/Heavy.svelte']!,
     };
     const { resolve, readFile } = memGraph(files);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
-    const res = monomorphize(models, plans, ON, '/App.svelte', ownSize);
+    const { variants } = await shakeApp('/App.svelte', resolve, readFile, true);
     // Leaf is never specialized (its owner Mid is a candidate).
-    expect([...res.variants.values()].some((v) => v.childId === '/Leaf.svelte')).toBe(false);
-    expect(res.bindings.some((b) => b.childId === '/Leaf.svelte')).toBe(false);
+    expect(Object.keys(variants).filter((s) => !s.startsWith('/Mid.svelte?'))).toEqual([]);
   });
 });
 
@@ -264,10 +196,10 @@ describe('monomorphization / bail-safety (soundness over aggressiveness)', () =>
       '/Heavy.svelte': CORRELATED_FILES['/Heavy.svelte']!,
     };
     const { resolve, readFile } = memGraph(files);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
+    const { plans } = await analyze('/App.svelte', resolve, readFile);
     expect(plans.get('/D.svelte')!.bail).toBe(true);
-    const res = monomorphize(models, plans, ON, '/App.svelte', ownSize);
-    expect(res.variants.size).toBe(0); // escaped child -> no specialization
+    const { variants } = await shakeApp('/App.svelte', resolve, readFile, true);
+    expect(variants).toEqual({}); // escaped child -> no specialization
   });
 
   it('a prop shadowed by an `{#each as}` binding is never frozen', async () => {
@@ -281,9 +213,11 @@ describe('monomorphization / bail-safety (soundness over aggressiveness)', () =>
         `<ul>{#each items as item}{#if item}<li>{item}</li>{/if}{/each}</ul>\n`,
     };
     const { resolve, readFile } = memGraph(files);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
-    const res = monomorphize(models, plans, ON, '/App.svelte', ownSize);
-    for (const v of res.variants.values()) expect(v.foldedProps.has('item')).toBe(false);
+    // Let any copy pay off, so that only the shadowing can stop `item` from being frozen.
+    const out = await shakeApp('/App.svelte', resolve, readFile, { minSavings: -1e6 });
+    const children = [out.files['/Child.svelte']!, ...Object.values(out.variants)];
+    for (const code of children) expect(code).toContain('{#if item}');
+    await assertSameApp(files, out);
   });
 
   it('a call site inside a DEAD `{#if}` span is never specialized', async () => {
@@ -298,10 +232,8 @@ describe('monomorphization / bail-safety (soundness over aggressiveness)', () =>
         `{#if variant === 'danger'}<strong>D</strong>{:else}<i>o</i>{/if}\n`,
     };
     const { resolve, readFile } = memGraph(files);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
-    const res = monomorphize(models, plans, ON, '/App.svelte', ownSize);
-    const btnVariants = [...res.variants.values()].filter((v) => v.childId === '/Btn.svelte');
-    expect(btnVariants.length).toBe(0);
+    const { variants } = await shakeApp('/App.svelte', resolve, readFile, true);
+    expect(variants).toEqual({});
   });
 
   it('rest forwarding survives a specialized site (and renders identically)', async () => {
@@ -317,35 +249,11 @@ describe('monomorphization / bail-safety (soundness over aggressiveness)', () =>
       '/Heavy.svelte': CORRELATED_FILES['/Heavy.svelte']!,
     };
     const { resolve, readFile } = memGraph(files);
-    const res = await svelteShakerWithMono(
-      '/App.svelte',
-      resolve,
-      readFile,
-      ON,
-      (id) => id,
-      undefined,
-      undefined,
-      ownSize,
-    );
-    const variant = [...res.mono.variants.values()][0]!;
-    expect(variant.code).toContain('{...rest}'); // rest still forwarded
-    expect(variant.code).not.toContain('<Heavy');
-    assertCompiles(variant.code, 'Child.svelte');
-
-    // Differential SSR: variant + forwarded rest renders identically to base.
-    const deps = { './Heavy.svelte': files['/Heavy.svelte']! };
-    const before = await renderGraphHtml(
-      { specifier: './Child.svelte', source: files['/Child.svelte']! },
-      deps,
-      { a: 0, b: 1, id: 'X' },
-    );
-    const after = await renderGraphHtml(
-      { specifier: './Child.svelte', source: variant.code },
-      deps,
-      { id: 'X' },
-    );
-    expect(after).toBe(before);
-    expect(before).toBe('<div id="X">base</div>');
+    const out = await shakeApp('/App.svelte', resolve, readFile, true);
+    const variant = Object.values(out.variants)[0]!;
+    expect(variant).toContain('{...rest}'); // rest still forwarded
+    expect(variant).not.toContain('<Heavy');
+    await assertSameApp(files, out);
   });
 });
 

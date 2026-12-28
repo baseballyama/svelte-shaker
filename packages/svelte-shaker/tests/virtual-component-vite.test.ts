@@ -5,13 +5,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { build, type Plugin, type Rollup } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { shaker } from '../src/vite';
-import { tryLoadNativeEngine } from '../src/native-engine';
 
 // Issue #203: a component whose resolved id is not a file on disk — a `\0`-prefixed
 // virtual id, or a path-shaped id another plugin's `load` hook supplies — is part of the
 // program like any other: its call sites count, and it costs nobody else the shake.
 const BASE = join(dirname(fileURLToPath(import.meta.url)), '.shaker-tmp-virtual');
-const nativeAvailable = tryLoadNativeEngine() !== null;
 const IF_MACHINERY = /\bif_block\b|\$\.if\(/;
 
 const SUB = [
@@ -54,41 +52,32 @@ async function bundle(root: string, pre: unknown[]): Promise<string> {
 }
 
 describe('vite-plugin-svelte-shaker — virtual component ids (#203)', () => {
-  const engines = [
-    { engine: 'js' as const, skip: false },
-    { engine: 'rust' as const, skip: !nativeAvailable },
-  ];
   const ids = {
     'null-prefixed': () => '\0virtual-child.svelte',
     'path-shaped': (root: string) => join(root, '__virtual__/Child.svelte'),
   };
 
-  for (const { engine, skip } of engines) {
-    for (const [kind, makeId] of Object.entries(ids)) {
-      it.skipIf(skip)(
-        `${engine} engine: a ${kind} virtual child does not cost the shake`,
-        async () => {
-          const root = join(BASE, `child-${engine}-${kind}`);
-          const id = makeId(root);
-          writeApp(root, {
-            'main.ts': MAIN,
-            'App.svelte': `<script>\n  import Child from 'virtual:child';\n  import Sub from './Sub.svelte';\n</script>\n<Child/><Sub hasIcon={false}/>`,
-            'Sub.svelte': `${SUB}\n`,
-          });
-          const code = await bundle(root, [
-            shaker({ monomorphize: false, engine }),
-            {
-              name: 'virtual-child',
-              resolveId: (source: string) => (source === 'virtual:child' ? id : null),
-              load: (loaded: string) => (loaded === id ? '<p>CHILD</p>' : null),
-            },
-          ]);
-          expect(code).toContain('CHILD');
-          expect(code).toContain('base');
-          expect(code).not.toContain('ICON BRANCH');
+  for (const [kind, makeId] of Object.entries(ids)) {
+    it(`a ${kind} virtual child does not cost the shake`, async () => {
+      const root = join(BASE, `child-${kind}`);
+      const id = makeId(root);
+      writeApp(root, {
+        'main.ts': MAIN,
+        'App.svelte': `<script>\n  import Child from 'virtual:child';\n  import Sub from './Sub.svelte';\n</script>\n<Child/><Sub hasIcon={false}/>`,
+        'Sub.svelte': `${SUB}\n`,
+      });
+      const code = await bundle(root, [
+        shaker({ monomorphize: false }),
+        {
+          name: 'virtual-child',
+          resolveId: (source: string) => (source === 'virtual:child' ? id : null),
+          load: (loaded: string) => (loaded === id ? '<p>CHILD</p>' : null),
         },
-      );
-    }
+      ]);
+      expect(code).toContain('CHILD');
+      expect(code).toContain('base');
+      expect(code).not.toContain('ICON BRANCH');
+    });
   }
 
   // A virtual PARENT: `Wrapper.svelte` exists only in a plugin's `load` hook and
@@ -125,16 +114,11 @@ describe('vite-plugin-svelte-shaker — virtual component ids (#203)', () => {
       }),
     );
 
-    for (const { engine, skip } of engines) {
-      it.skipIf(skip)(
-        `${engine} engine: keeps the branch only the virtual parent reaches`,
-        async () => {
-          const code = await bundle(dir, [shaker({ engine }), virtualParent()]);
-          expect(code).toContain('ICON BRANCH');
-          expect(code).toMatch(IF_MACHINERY);
-        },
-      );
-    }
+    it(`keeps the branch only the virtual parent reaches`, async () => {
+      const code = await bundle(dir, [shaker(), virtualParent()]);
+      expect(code).toContain('ICON BRANCH');
+      expect(code).toMatch(IF_MACHINERY);
+    });
   });
 
   // Control: a virtual NON-component module (the `$env/static/public` shape) that a

@@ -5,11 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { compile } from 'svelte/compiler';
 import { render } from 'svelte/server';
-import { svelteShaker, type ReadFile } from '../src/index';
-import { analyze } from '../src/analyze';
-import { evaluateWithSets } from '../src/eval';
-import { parseSvelte, type AnyNode } from '../src/parse';
-import type { Literal } from '../src/ir';
+import { svelteShaker, type ReadFile, analyze } from './engine';
 import { assertCompiles, cleanTmp, renderHtml } from './diff';
 import { memGraph } from './mem-graph';
 
@@ -257,51 +253,50 @@ describe('probe: callback-parameter shadowing a folded prop', () => {
 // ----------------------------------------------------------------------
 
 describe('probe: loose-equality coercion in set narrowing', () => {
-  function expr(src: string): AnyNode {
-    const ast = parseSvelte(`{${src}}`, 'expr.svelte');
-    const tag = ast.fragment.nodes?.find((n) => n.type === 'ExpressionTag');
-    if (!tag?.expression) throw new Error(`no expression in {${src}}`);
-    return tag.expression;
-  }
-  const consts = (o: Record<string, Literal>) => new Map(Object.entries(o));
-  const sets = (o: Record<string, Literal[]>) => new Map(Object.entries(o));
-  const empty = consts({});
-
-  it('`n == false` over {0,1} is UNKNOWN (0 == false is true at runtime)', () => {
-    expect(evaluateWithSets(expr('n == false'), empty, sets({ n: [0, 1] })).known).toBe(false);
-  });
-
-  it("`n == ''` over {0,2} is UNKNOWN (0 == '' is true)", () => {
-    expect(evaluateWithSets(expr("n == ''"), empty, sets({ n: [0, 2] })).known).toBe(false);
-  });
-
-  it('`x == undefined` over {null,1} is UNKNOWN (null == undefined is true)', () => {
-    expect(evaluateWithSets(expr('x == undefined'), empty, sets({ x: [null, 1] })).known).toBe(
-      false,
+  /** The arms of `{#if test}YES{:else}NO{/if}` left when `name` is one of `values`. */
+  async function arms(test: string, name: string, values: unknown[]): Promise<string[]> {
+    const sites = values.map((v) => `<Child ${name}={${JSON.stringify(v)}} />`).join('');
+    const { out, readFile } = await shake({
+      '/App.svelte': `<script>import Child from './Child.svelte';</script>${sites}`,
+      '/Child.svelte': `<script>let { ${name} } = $props();</script>{#if ${test}}YES{:else}NO{/if}`,
+    });
+    const child = await expectSound(
+      out,
+      readFile,
+      '/Child.svelte',
+      values.map((v) => ({ [name]: v })),
     );
+    return ['YES', 'NO'].filter((arm) => child.includes(arm));
+  }
+  const BOTH = ['YES', 'NO'];
+
+  it('`n == false` over {0,1} is UNKNOWN (0 == false is true at runtime)', async () => {
+    expect(await arms('n == false', 'n', [0, 1])).toEqual(BOTH);
   });
 
-  it('`b == 1` over {true,false} is UNKNOWN (true == 1 is true)', () => {
-    expect(evaluateWithSets(expr('b == 1'), empty, sets({ b: [true, false] })).known).toBe(false);
+  it("`n == ''` over {0,2} is UNKNOWN (0 == '' is true)", async () => {
+    expect(await arms("n == ''", 'n', [0, 2])).toEqual(BOTH);
   });
 
-  it("`n != ''` over {0,1} is UNKNOWN (negation path; 0 != '' is false)", () => {
-    expect(evaluateWithSets(expr("n != ''"), empty, sets({ n: [0, 1] })).known).toBe(false);
+  it('`x == undefined` over {null,1} is UNKNOWN (null == undefined is true)', async () => {
+    expect(await arms('x == undefined', 'x', [null, 1])).toEqual(BOTH);
   });
 
-  it('strict `===` set narrowing stays correct (lit ∉ set -> provably false)', () => {
-    expect(evaluateWithSets(expr('n === 2'), empty, sets({ n: [0, 1] }))).toEqual({
-      known: true,
-      value: false,
-    });
+  it('`b == 1` over {true,false} is UNKNOWN (true == 1 is true)', async () => {
+    expect(await arms('b == 1', 'b', [true, false])).toEqual(BOTH);
   });
 
-  it('loose `==` is still provably FALSE when no member can coerce-match', () => {
+  it("`n != ''` over {0,1} is UNKNOWN (negation path; 0 != '' is false)", async () => {
+    expect(await arms("n != ''", 'n', [0, 1])).toEqual(BOTH);
+  });
+
+  it('strict `===` set narrowing stays correct (lit ∉ set -> provably false)', async () => {
+    expect(await arms('n === 2', 'n', [0, 1])).toEqual(['NO']);
+  });
+
+  it('loose `==` is still provably FALSE when no member can coerce-match', async () => {
     // No member of {1,2} loosely equals 'x', so the arm is genuinely dead.
-    expect(evaluateWithSets(expr("n == 'x'"), empty, sets({ n: [1, 2] }))).toEqual({
-      known: true,
-      value: false,
-    });
+    expect(await arms("n == 'x'", 'n', [1, 2])).toEqual(['NO']);
   });
 
   it('end-to-end: `{#if n == false}` over occurring {0,1} keeps the live arm', async () => {

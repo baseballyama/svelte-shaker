@@ -1,5 +1,5 @@
 {
-  // Isolated declarations let tsdown's Oxc path generate and bundle the three
+  // Isolated declarations let tsdown's Oxc path generate and bundle the
   // public type surfaces without publishing declarations for internal modules.
   "extends": "./tsconfig.json",
   "compilerOptions": {

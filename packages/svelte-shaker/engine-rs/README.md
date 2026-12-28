@@ -1,12 +1,11 @@
 # svelte-shaker-engine
 
-The Rust core of the svelte-shaker engine (`docs/RUST-MIGRATION.md` M4+): the
-linking of the captured module graph, the whole-program analysis, the
-monomorphization graph/gate, and the transform. It has
+The svelte-shaker engine, in Rust: the linking of the captured module graph, the
+whole-program analysis, the monomorphization graph/gate, and the transform. It has
 no boundary of its own — it is linked as an **rlib** by
-[`engine-scan-native`](../engine-scan-native), the napi addon that owns the JS
-boundary. Every slice is pinned against the TypeScript engine by a differential test
-(`packages/svelte-shaker/tests/native-full-shake.test.ts`).
+[`engine-scan-native`](../engine-scan-native), which adds the parser and the boundary
+to JS (a napi addon or a WebAssembly module). It is tested end to end through that
+boundary by the tests in [`packages/svelte-shaker/tests`](../tests).
 
 ## Design
 
@@ -17,8 +16,8 @@ shape); the caller parses and passes the AST in. So this crate needs only
 per-file fan-out) — no heavy compiler crate.
 
 `link::link_graph` turns the module graph into the shake's input, and
-`shake_program_with_mono_value` shakes; it takes the parsed ASTs
-by reference, so the native session can retain them across builds without the
+`shake_program` shakes; it takes the parsed ASTs
+by reference, so the caller can retain them across builds without the
 engine ever cloning the whole program.
 
 ## Build

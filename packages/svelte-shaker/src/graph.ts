@@ -1,8 +1,7 @@
 /**
  * The module graph a bundler actually built, reduced to what the whole-program
- * analysis needs (docs/REARCHITECTURE.md §4.1).  Produced by the Shell's capture
- * pass and consumed by {@link linkGraph}; plain JSON, so it can cross a process or a
- * native boundary unchanged.
+ * analysis needs (docs/REARCHITECTURE.md §4.1).  Plain JSON, so it can cross a process
+ * or the boundary to the engine unchanged (`engine-rs/src/link.rs` reads it).
  */
 
 /** A bundler module id, verbatim (it may carry a query or a `\0` prefix). */
@@ -58,7 +57,7 @@ export interface SvelteFacts {
   hasHiddenCallers: boolean;
 }
 
-interface CapturedModuleBase {
+interface ModuleBase {
   id: ModuleId;
   /** Reachable from outside the graph (a bundler entry, or nothing imports it). */
   entry: boolean;
@@ -70,15 +69,13 @@ interface CapturedModuleBase {
   resolved: Record<string, ModuleId>;
 }
 
-export interface CapturedJs extends CapturedModuleBase {
+export interface JsModule extends ModuleBase {
   kind: 'js';
-  /** Content hash of the final code, to detect that the real build saw another one. */
-  hash: string;
   /** `null` when the module could not be parsed. */
   facts: JsFacts | null;
 }
 
-export interface CapturedSvelte extends CapturedModuleBase {
+export interface SvelteModule extends ModuleBase {
   kind: 'svelte';
   /** The source exactly as the Svelte compiler receives it. */
   code: string;
@@ -86,7 +83,17 @@ export interface CapturedSvelte extends CapturedModuleBase {
   facts: SvelteFacts | null;
 }
 
-export type CapturedModule = CapturedJs | CapturedSvelte;
+/** What the engine decides on: one list of modules per environment the app is built for. */
+export interface ModuleGraph {
+  environments: { modules: (JsModule | SvelteModule)[] }[];
+}
+
+export interface CapturedJs extends JsModule {
+  /** Content hash of the final code, to detect that the real build saw another one. */
+  hash: string;
+}
+
+export type CapturedModule = CapturedJs | SvelteModule;
 
 export interface CapturedEnvironment {
   name: string;

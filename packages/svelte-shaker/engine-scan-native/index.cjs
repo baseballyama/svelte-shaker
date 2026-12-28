@@ -53,7 +53,13 @@ function loadAddon() {
       try {
         const srcMtime = fs.statSync(dylib).mtimeMs;
         const dstMtime = fs.existsSync(nodeCopy) ? fs.statSync(nodeCopy).mtimeMs : -1;
-        if (srcMtime > dstMtime) fs.copyFileSync(dylib, nodeCopy);
+        if (srcMtime > dstMtime) {
+          // Renamed into place: a process starting next to this one, as test workers do,
+          // must not load a half-written file.
+          const partial = `${nodeCopy}.${process.pid}`;
+          fs.copyFileSync(dylib, partial);
+          fs.renameSync(partial, nodeCopy);
+        }
       } catch {
         /* fall through to require attempt */
       }

@@ -1,8 +1,5 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { svelteShaker } from '../src/index';
-import { analyze } from '../src/analyze';
-import { shakeWithRevertCascade } from '../src/revert-cascade';
-import { transformAll } from '../src/transform';
+import { svelteShaker, analyze, shakeWithFault } from './engine';
 import { assertCompiles, cleanTmp, renderGraphHtml } from './diff';
 import { memGraph } from './mem-graph';
 
@@ -241,7 +238,7 @@ describe('interprocedural pass-through of value sets', () => {
     // The spread after the explicit could override `variant`, so the value set is
     // ⊤ (top): neither folded nor narrowed, even though the set is forwarded.
     expect(plans.get('/Child.svelte')!.narrow.has('variant')).toBe(false);
-    expect(plans.get('/Child.svelte')!.valueSets.get('variant')!.top).toBe(true);
+    expect(plans.get('/Child.svelte')!.constFold.has('variant')).toBe(false);
 
     const out = await shakeSound(files);
     expect(out['/Child.svelte']!).toContain('danger'); // arm kept
@@ -272,17 +269,11 @@ describe('revert cascade recomputes pass-through value sets', () => {
         `{#if variant === 'primary'}<b>P</b>{:else if variant === 'secondary'}<em>S</em>{:else if variant === 'danger'}<strong>D</strong>{/if}\n`,
     };
     const { resolve, readFile } = memGraph(files);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
+    const { plans } = await analyze('/App.svelte', resolve, readFile);
     // Without a fault, the pass-through narrows Child.variant and drops `danger`.
     expect(plans.get('/Child.svelte')!.narrow.get('variant')).toEqual(['primary', 'secondary']);
 
-    let pass = 0;
-    const out = shakeWithRevertCascade(models, plans, (p) => {
-      const result = transformAll(models, p);
-      // Fault-inject: Mid's first (folded) output is unparseable, forcing a revert.
-      if (pass++ === 0) result['/Mid.svelte'] = '<script>\n  let x = ;\n</script>\n';
-      return result;
-    });
+    const out = await shakeWithFault(files, '/Mid.svelte', 1, resolve);
 
     // Mid reverted to its original; because the fixpoint was RECOMPUTED, Child
     // un-narrowed too and keeps every arm, so the `danger` arm is back.

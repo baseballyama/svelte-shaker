@@ -1,0 +1,995 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`the shaken corpus > e2e/src/App.svelte 1`] = `
+{
+  "files": {
+    "e2e/src/App.svelte": "<script lang="ts">
+  // Pattern 13: imported through the barrel re-export (index.ts).
+  import {
+    AliasedProp,
+    Bindable,
+    DynamicComponent,
+    MultiCallSites,
+    TernaryNestedFold,
+    RestProps,
+    ShorthandFold,
+    Snippets,
+    StyleStrip,
+    TernaryFold,
+    TypedProps,
+    CssProps,
+  } from './patterns/index.ts';
+
+  // Pattern 3: the real mode-watcher ModeWatcher component.
+  // Rendered with no props so the shaker sees every prop at its default.
+  // This is the component that triggered issue #37.
+  import { ModeWatcher } from 'mode-watcher';
+</script>
+
+<!-- Pattern 3: real ModeWatcher from mode-watcher — exercises the
+     aliased-prop + same-named-import bug (#37) against the actual library. -->
+<ModeWatcher />
+
+<!-- Pattern 1: shorthand prop fold + dead {#if} arm. -->
+<ShorthandFold />
+
+<!-- Pattern 2: local reproduction of the #37 aliased-prop pattern. -->
+<AliasedProp />
+
+<!-- Pattern 4: folded prop substituted inside a collapsed ternary arm. -->
+<TernaryNestedFold />
+
+<!-- Pattern 5: rest props + spread.  \`hidden\` folds to false; rest survives. -->
+<RestProps id="box-1" class="rest-box" />
+
+<!-- Pattern 6: same constant from two call sites → shaker folds. -->
+<MultiCallSites />
+<MultiCallSites />
+
+<!-- Pattern 7: ternary folding. -->
+<TernaryFold isActive={false} />
+
+<!-- Pattern 8: CSS class stripping.  Two values keep primary/secondary rules;
+     danger and ghost are dead and should be stripped. -->
+<StyleStrip variant="primary" />
+<StyleStrip variant="secondary" />
+
+<!-- Pattern 9: snippets + {#each} with shadowing. -->
+<Snippets />
+
+<!-- Pattern 10: $bindable() prop (no bind: at call site). -->
+<Bindable />
+
+<!-- Pattern 11: dynamic component — engine bails, output unchanged. -->
+<DynamicComponent />
+
+<!-- Pattern 12: TypeScript-typed props with lang="ts" interface. -->
+<TypedProps />
+
+<!-- Pattern 14: non-prop call-site attributes.  \`--accent\` renders a
+     <svelte-css-wrapper> element and \`my:directive\` is a preprocessor marker;
+     both must survive, while \`tone\` still folds. -->
+<CssProps my:directive --accent="crimson" />
+",
+    "e2e/src/patterns/AliasedProp.svelte": "<script lang="ts">
+  // Pattern 2: aliased destructure + same-named import — the exact structure
+  // that triggered issue #37 in mode-watcher's ModeWatcher.svelte.
+  //
+  // \`storageKey\` is BOTH the import binding below AND the prop name.
+  // \`storageKeyProp\` is the alias: the local variable the body uses.
+  // When the shaker folds the never-passed \`storageKey\` prop it must replace
+  // every reference to \`storageKeyProp\` — not just remove it from $props().
+  // Failing to do so leaves \`storageKey.value = storageKeyProp\` alive with
+  // no binding for \`storageKeyProp\`, which throws ReferenceError during SSR.
+  import { storageKey } from './aliased-constants.ts';
+
+
+  // Synchronous mutation that runs at component instantiation time in SSR —
+  // exactly the pattern from mode-watcher that surfaces the ReferenceError.
+  storageKey.value = "aliased-default";
+</script>
+
+<span data-key={"aliased-default"}>{"aliased-default"}</span>
+",
+    "e2e/src/patterns/CssProps.svelte": "<script lang="ts">
+  // Pattern 14: non-prop call-site attributes.
+  // App passes this component a CSS custom property (\`--accent\`) and an
+  // attribute in a namespace Svelte does not define (\`my:directive\`).  Neither
+  // is a prop this component can read, so the shaker must leave both on the call
+  // site while still folding \`tone\` away.  The \`--accent\` half is what the
+  // differential oracle sees: Svelte compiles it to \`$.css_props(...)\`, which
+  // renders a real <svelte-css-wrapper> element around this component.
+</script>
+
+<p class="accented">{"warm"}</p>
+
+<style>
+  .accented {
+    color: var(--accent, black);
+  }
+</style>
+",
+    "e2e/src/patterns/DynamicComponent.svelte": "<script lang="ts">
+  // Pattern 11: dynamic component — engine must bail, output must still work.
+  // The component type is computed at runtime from an array index, so the
+  // shaker cannot statically resolve \`Cmp\` and must leave this file untouched.
+  import type { Component } from 'svelte';
+  import ShorthandFold from './ShorthandFold.svelte';
+  import TernaryFold from './TernaryFold.svelte';
+
+  // Typed by what the call site below passes; both components accept it
+  // (component props are contravariant), so no cast is needed.
+  const components: Component<{ isActive: boolean }>[] = [ShorthandFold, TernaryFold];
+  const Cmp = components[0];
+</script>
+
+<!-- \`svelte:component\` with a runtime-computed reference forces the engine
+     to bail.  Bailout is always sound: the output is the original source. -->
+<svelte:component this={Cmp} isActive={false} />
+",
+    "e2e/src/patterns/MultiCallSites.svelte": "<script lang="ts">
+  // Pattern 6: prop passed the same constant from multiple call sites.
+  // App renders this component twice, both times with variant="primary".
+  // The shaker should fold \`variant\` to "primary" at both sites.
+</script>
+
+<button class="btn btn-{"primary"}">{"primary"}</button>
+",
+    "e2e/src/patterns/RestProps.svelte": "<script lang="ts">
+  // Pattern 5: rest props + spread at call site.
+  // \`hidden\` is a declared prop (always passed false → folds and drops).
+  // \`...rest\` captures undeclared props (\`id\`, \`class\`) and must survive.
+  let { ...rest }: { [key: string]: unknown } = $props();
+</script>
+
+<div {...rest}>{" "}<p>rest-props content</p>
+</div>
+",
+    "e2e/src/patterns/StyleStrip.svelte": "<script lang="ts">
+  // Pattern 8: CSS class stripping.
+  // App renders this with both "primary" and "secondary", so the shaker knows
+  // \`variant\` ∈ {primary, secondary}.  Rules for .btn-danger and .btn-ghost
+  // cannot be reached and should be stripped from the compiled CSS.
+  let { variant }: { variant: 'primary' | 'secondary' | 'danger' | 'ghost' } = $props();
+</script>
+
+<button class="btn btn-{variant}">{variant}</button>
+
+<style>
+  .btn {
+    font: inherit;
+  }
+  .btn-primary {
+    color: green;
+  }
+  .btn-secondary {
+    color: teal;
+  }
+  /* These two rules are dead: no call site ever produces variant="danger"
+     or variant="ghost", so the shaker should strip them. */
+</style>
+",
+    "e2e/src/patterns/TernaryNestedFold.svelte": "<script lang="ts">
+  // Pattern 4: folded prop referenced inside the taken arm of a ternary
+  // ("fold-nested").  Svelte 5 disallows genuine nested destructuring in
+  // $props(), so this pattern tests the next closest thing: both \`flag\` and
+  // \`text\` default and fold, then \`{flag ? text : 'none'}\` collapses to its
+  // taken arm, which itself contains the folded \`text\`.  The shaker must
+  // substitute \`text\` into that emitted arm — not leave a dangling reference.
+</script>
+
+<p data-nested="true">{"hello"}</p>
+",
+    "e2e/src/patterns/TypedProps.svelte": "<script lang="ts">
+  // Pattern 12: TypeScript-typed props with lang="ts" and an inline interface.
+  // \`subtitle\` and \`featured\` are never passed → fold to their defaults.
+  // The \`featured\` fold makes \`.featured\` a dead CSS rule.
+  interface CardProps {
+    title: string;
+    subtitle?: string;
+    featured?: boolean;
+  }
+
+</script>
+
+<article class:featured={false}>
+  <h2>{"e2e test"}</h2>
+  <p>{"default subtitle"}</p>
+</article>
+
+<style>
+  .featured {
+    border: 2px solid gold;
+  }
+</style>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > example/src/App.svelte 1`] = `
+{
+  "files": {
+    "example/src/App.svelte": "<script lang="ts">
+  import svelteLogo from './assets/svelte.svg';
+  import viteLogo from '/vite.svg';
+  import Counter from './lib/Counter.svelte';
+  import Badge from './lib/Badge.svelte';
+  import Panel from './lib/Panel.svelte';
+</script>
+
+<main>
+  <div>
+    <a href="https://vitejs.dev" target="_blank" rel="noreferrer">
+      <img src={viteLogo} class="logo" alt="Vite Logo" />
+    </a>
+    <a href="https://svelte.dev" target="_blank" rel="noreferrer">
+      <img src={svelteLogo} class="logo svelte" alt="Svelte Logo" />
+    </a>
+  </div>
+  <h1>Vite + Svelte</h1>
+
+  <div class="card">
+    <Counter />
+  </div>
+
+  <p>
+    <Badge label="build" />
+    <Badge label="tests" />
+  </p>
+
+  <Panel />
+
+  <p>
+    Check out <a href="https://github.com/sveltejs/kit#readme" target="_blank" rel="noreferrer">
+      SvelteKit
+    </a>, the official Svelte app framework powered by Vite!
+  </p>
+
+  <p class="read-the-docs">Click on the Vite and Svelte logos to learn more</p>
+</main>
+
+<style>
+  .logo {
+    height: 6em;
+    padding: 1.5em;
+    will-change: filter;
+    transition: filter 300ms;
+  }
+  .logo:hover {
+    filter: drop-shadow(0 0 2em #646cffaa);
+  }
+  .logo.svelte:hover {
+    filter: drop-shadow(0 0 2em #ff3e00aa);
+  }
+  .read-the-docs {
+    color: #888;
+  }
+</style>
+",
+    "example/src/lib/Badge.svelte": "<script lang="ts">
+  // Both call sites in App.svelte pass the same \`variant\` literal, so this
+  // prop constant-folds to \`'info'\`: it's dropped from the $props()
+  // signature, the \`variant === 'warning'\` branch below is dead and gets
+  // removed, and \`.badge-warning-flag\` (only reachable from that branch)
+  // is pruned from <style>.
+  let { label }: { label: string; } = $props();
+</script>
+
+<span class="badge">
+  {label}{" "}</span>
+
+<style>
+  .badge {
+    display: inline-block;
+    padding: 0.15em 0.6em;
+    border-radius: 999px;
+    font-size: 0.8em;
+    background: #e0f2fe;
+    color: #075985;
+  }
+</style>
+",
+    "example/src/lib/Panel.svelte": "<script lang="ts">
+  // No call site in App.svelte ever passes \`collapsed\`, so it constant-folds
+  // to its default (\`false\`): it's dropped from the $props() signature, the
+  // {#if collapsed} branch below is dead and gets removed, and
+  // \`.panel-collapsed-hint\` (only reachable from that branch) is pruned
+  // from <style>.
+</script>
+
+<section class="panel">
+  <h2>{"Notes"}</h2>{" "}</section>
+
+<style>
+  .panel {
+    border: 1px solid #d1d5db;
+    border-radius: 8px;
+    padding: 0.75em 1em;
+  }
+</style>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/basic1/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/basic1/input/App.svelte": "<script>
+  import Sub from './Sub.svelte';
+</script>
+
+<Sub />
+",
+    "svelte-shaker/tests/fixtures/basic1/input/Sub.svelte": "<script lang="ts">
+</script>{" "}<p>This is Sub Component</p>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/cascade/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/cascade/input/App.svelte": "<script lang="ts">
+  import Mid from './Mid.svelte';
+</script>
+
+<Mid />
+",
+    "svelte-shaker/tests/fixtures/cascade/input/Mid.svelte": "<script lang="ts">
+  import Heavy from './Heavy.svelte';
+
+</script>{" "}<p>mid</p>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/css-dead-branch/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/css-dead-branch/input/App.svelte": "<script>
+  import Btn from './Btn.svelte';
+</script>
+
+<Btn size="sm" />
+<Btn size="lg" />
+",
+    "svelte-shaker/tests/fixtures/css-dead-branch/input/Btn.svelte": "<script>
+  let { size } = $props();
+  let dyn = Math.random() > 0.5 ? 'p' : 'q';
+</script>
+
+<button class="btn btn-{size}">{size}</button>{" "}<style>
+  .btn { font: inherit }
+  .btn-sm { color: green }
+  .btn-lg { color: teal }
+</style>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/css-reverse-only/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/css-reverse-only/input/Card.svelte": "<script>
+  import Child from './Child.svelte';
+  let dyn = Math.random() > 0.5 ? 'p' : 'q';
+</script>
+
+<button class="btn">x</button>
+<Child></Child>
+
+<style>
+  .btn { font: inherit }
+</style>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/css-variant/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/css-variant/input/Btn.svelte": "<script lang="ts">
+  let { variant }: { variant: 'primary' | 'secondary' | 'danger' | 'ghost' } =
+    $props();
+</script>
+
+<button class="btn btn-{variant}">click</button>
+
+<style>
+  .btn {
+    font: inherit;
+  }
+  .btn-primary {
+    color: green;
+  }
+  .btn-secondary {
+    color: teal;
+  }
+  button {
+    padding: 4px;
+  }
+  .btn:hover {
+    color: navy;
+  }
+</style>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/drop-trailing-run/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/drop-trailing-run/input/Sub.svelte": "<script>
+  let { a } = $props();
+</script>
+
+<p>{a}{1}{2}{3}</p>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/else-empty-consequent/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/else-empty-consequent/input/App.svelte": "<script lang="ts">
+  import Btn from './Btn.svelte';
+  import Btn__shaker_v0 from "svelte-shaker/tests/fixtures/else-empty-consequent/input/Btn.svelte?shaker_variant=0";
+  import Btn__shaker_v1 from "svelte-shaker/tests/fixtures/else-empty-consequent/input/Btn.svelte?shaker_variant=1";
+</script>
+
+<Btn__shaker_v0 />
+<Btn__shaker_v1 />
+",
+    "svelte-shaker/tests/fixtures/else-empty-consequent/input/Btn.svelte": "<script lang="ts">
+  import Heavy from './Heavy.svelte';
+  let { variant }: { variant: 'primary' | 'secondary' } = $props();
+</script>
+
+{#if variant === 'primary'}
+  <b>P</b>
+{:else if variant === 'secondary'}{:else}
+  <Heavy />
+{/if}
+",
+  },
+  "variants": {
+    "svelte-shaker/tests/fixtures/else-empty-consequent/input/Btn.svelte?shaker_variant=0": "<script lang="ts">
+  import Heavy from './Heavy.svelte';
+</script>
+
+<b>P</b>
+",
+    "svelte-shaker/tests/fixtures/else-empty-consequent/input/Btn.svelte?shaker_variant=1": "<script lang="ts">
+  import Heavy from './Heavy.svelte';
+</script>
+
+
+",
+  },
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/else-exhaustive/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/else-exhaustive/input/App.svelte": "<script lang="ts">
+  import Btn from './Btn.svelte';
+  import Btn__shaker_v0 from "svelte-shaker/tests/fixtures/else-exhaustive/input/Btn.svelte?shaker_variant=0";
+  import Btn__shaker_v1 from "svelte-shaker/tests/fixtures/else-exhaustive/input/Btn.svelte?shaker_variant=1";
+</script>
+
+<Btn__shaker_v0 />
+<Btn__shaker_v1 />
+",
+    "svelte-shaker/tests/fixtures/else-exhaustive/input/Btn.svelte": "<script lang="ts">
+  import Heavy from './Heavy.svelte';
+  let { variant }: { variant: 'primary' | 'secondary' } = $props();
+</script>
+
+{#if variant === 'primary'}
+  <b>P</b>
+{:else if variant === 'secondary'}
+  <em>S</em>
+{/if}
+",
+  },
+  "variants": {
+    "svelte-shaker/tests/fixtures/else-exhaustive/input/Btn.svelte?shaker_variant=0": "<script lang="ts">
+  import Heavy from './Heavy.svelte';
+</script>
+
+<b>P</b>
+",
+    "svelte-shaker/tests/fixtures/else-exhaustive/input/Btn.svelte?shaker_variant=1": "<script lang="ts">
+  import Heavy from './Heavy.svelte';
+</script>
+
+<em>S</em>
+",
+  },
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/fold-alias/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/fold-alias/input/Sub.svelte": "<script>
+  import { modeStorageKey, themeStorageKey } from './keys.js';
+  modeStorageKey.current = "mode-watcher-mode";
+  themeStorageKey.current = "mode-watcher-theme";
+</script>
+
+<p>mode key: {"mode-watcher-mode"}</p>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/fold-local-state/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/fold-local-state/input/App.svelte": "<script>
+  import Toggle from './Toggle.svelte';
+  let count = $state(0);
+</script>
+<Toggle />
+",
+    "svelte-shaker/tests/fixtures/fold-local-state/input/Toggle.svelte": "<script>
+</script>{" "}<p>count is {0}</p>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/fold-nested/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/fold-nested/input/App.svelte": "<script lang="ts">
+  import Label from './Label.svelte';
+</script>
+
+<Label />
+",
+    "svelte-shaker/tests/fixtures/fold-nested/input/Label.svelte": "<script lang="ts">
+</script>
+
+<p>{"hi"}</p>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/fold-number-member/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/fold-number-member/input/App.svelte": "<script lang="ts">
+  import Sub from './Sub.svelte';
+</script>
+
+<Sub />
+",
+    "svelte-shaker/tests/fixtures/fold-number-member/input/Sub.svelte": "<script lang="ts">
+</script>
+
+<p>最大 {(5000).toLocaleString()} 件</p>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/fold-shorthand/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/fold-shorthand/input/Button.svelte": "<script>
+</script>
+
+<button class:compact={false} style:compact={false} compact={false} class="btn">click</button>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/fold-ternary/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/fold-ternary/input/App.svelte": "<script lang="ts">
+  import Badge from './Badge.svelte';
+</script>
+
+<Badge />
+",
+    "svelte-shaker/tests/fixtures/fold-ternary/input/Badge.svelte": "<script lang="ts">
+</script>
+
+<span class:active={false} data-state={false}>
+  {'off'}
+</span>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/if-true/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/if-true/input/App.svelte": "<script lang="ts">
+  import Panel from './Panel.svelte';
+</script>
+
+<Panel />
+",
+    "svelte-shaker/tests/fixtures/if-true/input/Panel.svelte": "<script lang="ts">
+</script>
+
+<p>always shown</p>
+
+
+
+<p>panel base</p>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/mono-correlated/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/mono-correlated/input/App.svelte": "<script lang="ts">
+  import Child from './Child.svelte';
+  import Child__shaker_v0 from "svelte-shaker/tests/fixtures/mono-correlated/input/Child.svelte?shaker_variant=0";
+</script>
+
+<Child__shaker_v0 />
+<Child__shaker_v0 />
+",
+  },
+  "variants": {
+    "svelte-shaker/tests/fixtures/mono-correlated/input/Child.svelte?shaker_variant=0": "<script lang="ts">
+  import Heavy from './Heavy.svelte';
+</script>
+
+<p>base</p>
+",
+  },
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/mono-japanese/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/mono-japanese/input/App.svelte": "<script lang="ts">
+  import Child from './Child.svelte';
+  import Child__shaker_v0 from "svelte-shaker/tests/fixtures/mono-japanese/input/Child.svelte?shaker_variant=0";
+</script>
+
+<Child__shaker_v0 />
+<Child__shaker_v0 />
+",
+  },
+  "variants": {
+    "svelte-shaker/tests/fixtures/mono-japanese/input/Child.svelte?shaker_variant=0": "<script lang="ts">
+  import Heavy from './Heavy.svelte';
+</script>
+
+<p>ベース表示</p>
+",
+  },
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/multibyte-before-removal/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/multibyte-before-removal/input/C.svelte": "<script>
+</script>
+
+<p>日本語テキストです</p>
+
+
+<p>base</p>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/narrow-passthrough/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/narrow-passthrough/input/Child.svelte": "<script lang="ts">
+  let { variant }: { variant: 'primary' | 'secondary' | 'danger' } = $props();
+</script>
+
+<div class="btn btn-{variant}">
+  {#if variant === 'primary'}
+    <b>P</b>
+  {:else}
+    <i>other</i>
+  {/if}
+</div>
+
+<style>
+  .btn-primary {
+    color: blue;
+  }
+</style>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/narrow-variant/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/narrow-variant/input/App.svelte": "<script lang="ts">
+  import Btn from './Btn.svelte';
+  import Btn__shaker_v0 from "svelte-shaker/tests/fixtures/narrow-variant/input/Btn.svelte?shaker_variant=0";
+  import Btn__shaker_v1 from "svelte-shaker/tests/fixtures/narrow-variant/input/Btn.svelte?shaker_variant=1";
+</script>
+
+<Btn__shaker_v0 />
+<Btn__shaker_v1 />
+",
+    "svelte-shaker/tests/fixtures/narrow-variant/input/Btn.svelte": "<script lang="ts">
+  let { variant }: { variant: 'primary' | 'secondary' | 'danger' } = $props();
+</script>
+
+{#if variant === 'primary'}
+  <b>P</b>
+{:else}
+  <i>other</i>
+{/if}
+",
+  },
+  "variants": {
+    "svelte-shaker/tests/fixtures/narrow-variant/input/Btn.svelte?shaker_variant=0": "<script lang="ts">
+</script>
+
+<b>P</b>
+",
+    "svelte-shaker/tests/fixtures/narrow-variant/input/Btn.svelte?shaker_variant=1": "<script lang="ts">
+</script>
+
+<i>other</i>
+",
+  },
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/nonprop-attrs/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/nonprop-attrs/input/App.svelte": "<script>
+  import Card from './Card.svelte';
+</script>
+
+<Card my:directive --accent="red" />
+",
+    "svelte-shaker/tests/fixtures/nonprop-attrs/input/Card.svelte": "<script>
+</script>
+
+<p>{"hi"}</p>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/rest-prop/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/rest-prop/input/App.svelte": "<script lang="ts">
+  import Box from './Box.svelte';
+</script>
+
+<!-- \`hidden\` is declared (folds & drops); \`id\` / \`class\` are undeclared and
+     flow through Box's \`...rest\` to the inner <div>, so they must survive. -->
+<Box id="x" class="box" />
+",
+    "svelte-shaker/tests/fixtures/rest-prop/input/Box.svelte": "<script lang="ts">
+  // \`hidden\` is a DECLARED prop; \`...rest\` only captures UNDECLARED props
+  // (\`id\`, \`class\` below). Folding/dropping \`hidden\` is sound despite \`rest\`.
+  let { ...rest }: { [key: string]: unknown } =
+    $props();
+</script>
+
+<div {...rest}>
+  <span>hidden flag is set</span>
+  <p>Box content</p>
+</div>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/spread-after/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/spread-after/input/App.svelte": "<script lang="ts">
+  import C from './C.svelte';
+
+  // \`rest\` is an opaque object, so the spread could set any prop. In source
+  // order \`a={1}\` is BEFORE the spread (rest may override it) and \`b={2}\` is
+  // AFTER it (rest cannot override it). svelte-shaker must reflect this.
+  const rest: Record<string, unknown> = { a: 99 };
+</script>
+
+<C a={1} {...rest} />
+",
+    "svelte-shaker/tests/fixtures/spread-after/input/C.svelte": "<script lang="ts">
+  let { a }: { a: number; } = $props();
+</script>
+
+{#if a === 1}
+  <p>A is one</p>
+{/if}
+
+<p>B is truthy</p>
+
+<p>C base</p>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/spread-const-object/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/spread-const-object/input/C.svelte": "<script lang="ts">
+</script>
+
+<p>primary</p>
+
+<p>one</p>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/unread-declared/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/unread-declared/input/App.svelte": "<script>
+  import Card from './Card.svelte';
+  import Badge from './Badge.svelte';
+  import Panel from './Panel.svelte';
+  import Parent from './Parent.svelte';
+  let { heavy, title } = $props();
+</script>
+<Card title={title} />
+<Badge label={title} />
+<Panel c={title} />
+<Parent label={title} />
+",
+    "svelte-shaker/tests/fixtures/unread-declared/input/Card.svelte": "<script>
+  let { title } = $props();
+</script>
+<h2>{title}</h2>
+",
+    "svelte-shaker/tests/fixtures/unread-declared/input/Panel.svelte": "<script>
+  let { c } = $props();
+</script>
+<span>{c}</span>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/unread-guard/input/App.svelte 1`] = `
+{
+  "files": {},
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/unread-input/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/unread-input/input/App.svelte": "<script>
+  import Icon from './Icon.svelte';
+  import Heavy from './Heavy.svelte';
+  let { glyph, label } = $props();
+</script>
+<Icon label={label} />
+<Icon label={label}></Icon>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/ws-compensate/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/ws-compensate/input/App.svelte": "<script lang="ts">
+  import Box from './Box.svelte';
+</script>
+
+<!-- \`hidden\` is proven false at the only call site, so the dead \`{#if}\` chain is
+     removed.  It separated the \`<div>\` edge from \`<p>\`, so a \`{" "}\` must replace
+     the chain or the rendered space between them is lost. -->
+<Box />
+",
+    "svelte-shaker/tests/fixtures/ws-compensate/input/Box.svelte": "<script lang="ts">
+</script>
+
+<div>{" "}<p>content</p>
+</div>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/ws-kept-arm/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/ws-kept-arm/input/App.svelte": "<script lang="ts">
+  import Tag from './Tag.svelte';
+</script>
+
+<!-- \`on\` is proven true, so \`{#if on}\` collapses to its arm.  The arm's leading
+     space was a block-fragment edge (trimmed); splicing it verbatim would gain a
+     space, so it is stripped. -->
+<Tag />
+",
+    "svelte-shaker/tests/fixtures/ws-kept-arm/input/Tag.svelte": "<script lang="ts">
+</script>
+
+<div><p>a</p><b>x</b><p>c</p></div>
+",
+  },
+  "variants": {},
+}
+`;
+
+exports[`the shaken corpus > svelte-shaker/tests/fixtures/ws-pre/input/App.svelte 1`] = `
+{
+  "files": {
+    "svelte-shaker/tests/fixtures/ws-pre/input/App.svelte": "<script lang="ts">
+  import Pre from './Pre.svelte';
+</script>
+
+<!-- Inside <pre> whitespace is observable, so the dead \`{#if}\` is deleted
+     verbatim with no \`{" "}\` compensation. -->
+<Pre />
+",
+    "svelte-shaker/tests/fixtures/ws-pre/input/Pre.svelte": "<script lang="ts">
+</script>
+
+<pre>
+  
+  <p>b</p></pre>
+",
+  },
+  "variants": {},
+}
+`;

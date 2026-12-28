@@ -1,8 +1,5 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { analyze } from '../src/analyze';
-import { svelteShaker } from '../src/index';
-import { shakeWithRevertCascade } from '../src/revert-cascade';
-import { transformAll } from '../src/transform';
+import { svelteShaker, shakeWithFault } from './engine';
 import { assertCompiles, cleanTmp, renderHtml } from './diff';
 import { memGraph } from './mem-graph';
 
@@ -174,14 +171,7 @@ describe('revert cascade: an unparseable child undoes its parent call-site edits
 
   it('force-bails the child and restores the call-site attribute', async () => {
     const { resolve, readFile } = memGraph(files);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
-    let pass = 0;
-    const out = shakeWithRevertCascade(models, plans, (p) => {
-      const result = transformAll(models, p);
-      // Simulate a transform bug that only affects the first, unbailed pass.
-      if (pass++ === 0) result['/Child.svelte'] = '<script>\n  let x = ;\n</script>\n';
-      return result;
-    });
+    const out = await shakeWithFault(files, '/Child.svelte', 1, resolve);
     // The child reverts to its original, and the parent's dropped attribute comes back.
     expect(out['/Child.svelte']).toBe(readFile('/Child.svelte'));
     expect(out['/App.svelte']).toContain('label="a"');
@@ -189,12 +179,7 @@ describe('revert cascade: an unparseable child undoes its parent call-site edits
 
   it('falls back to a whole-program no-op when a child never re-parses', async () => {
     const { resolve, readFile } = memGraph(files);
-    const { models, plans } = await analyze('/App.svelte', resolve, readFile);
-    const out = shakeWithRevertCascade(models, plans, (p) => {
-      const result = transformAll(models, p);
-      result['/Child.svelte'] = '<script>\n  let x = ;\n</script>\n'; // never parses, on every pass
-      return result;
-    });
+    const out = await shakeWithFault(files, '/Child.svelte', Infinity, resolve);
     // Cap reached: every file is its untouched original (always sound).
     expect(out['/Child.svelte']).toBe(readFile('/Child.svelte'));
     expect(out['/App.svelte']).toBe(readFile('/App.svelte'));

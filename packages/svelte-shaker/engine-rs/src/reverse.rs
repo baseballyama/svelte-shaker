@@ -1,11 +1,10 @@
-//! Reverse analysis (docs §PR4): drop the call-site inputs a child component can
-//! NEVER read.  The Rust port of reverse.ts — an input a child does not declare
+//! Reverse analysis: drop the call-site inputs a child component can
+//! NEVER read.  An input a child does not declare
 //! (and cannot capture via `...rest`) is invisible to it, so the attribute /
 //! `{#snippet}` block / body content supplying it is dead at every call site.
 //!
-//! Like the TS engine, this is a transform phase, not a fixpoint input: not
-//! re-analyzing after a removal can only over-count call sites (the sound
-//! direction).
+//! This is a transform phase, not a fixpoint input: not re-analyzing after a
+//! removal can only over-count call sites (the sound direction).
 
 use serde_json::Value;
 use hashbrown::{HashMap, HashSet};
@@ -129,7 +128,8 @@ fn collect_site_removals(node: &CallSiteNode, reachable: &HashSet<String>, ops: 
 /// boolean shorthand, static text, or a single literal / bare-identifier
 /// expression (`x={foo}`, `x={undefined}`).  A `$`-prefixed identifier is a Svelte
 /// store auto-subscription (`x={$foo}`) — reading it subscribes, a side effect —
-/// so it is NOT removable.  Mirrors `isSideEffectFreeValue`.
+/// so it is NOT removable.  A call, member access (a getter) or any other
+/// expression could run code, so it stays too.
 pub(crate) fn is_reverse_removable_value(value: &Value) -> bool {
     if value == &Value::Bool(true) {
         return true; // boolean shorthand
@@ -166,7 +166,7 @@ pub(crate) fn protect_spans(ops: &[ReverseOp]) -> Vec<Span> {
 /// Apply the reverse removals for one owner.  Skips a site folded away in phase 1
 /// (its `<Child>` node is inside an edited region), and an op contained in an
 /// already-applied removal (a nested call site inside a removed body), so no two
-/// removals overlap — matching `applyReverseRemovals`.
+/// removals overlap.
 pub(crate) fn apply_reverse_removals(ops: &[ReverseOp], edits: &mut MagicEdit, edited_spans: &[Span]) {
     let mut spans: Vec<Span> = Vec::new();
     for op in ops {

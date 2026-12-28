@@ -1420,6 +1420,7 @@ dependencies = [
 name = "svelte-shaker-engine-scan-native"
 version = "0.0.0"
 dependencies = [
+ "hashbrown",
  "napi",
  "napi-build",
  "napi-derive",

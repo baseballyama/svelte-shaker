@@ -1,35 +1,15 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import {
-  buildAnalyzeInput,
-  svelteShakerWithMono,
-  type MonomorphizeOptions,
-  type Parse,
-} from '../src/index';
-import { shakeInputNative } from '../src/native-engine';
-import { tryLoadRsvelteOwnSize, tryLoadRsvelteParser } from '../src/rsvelte-parse';
-import { assertCompiles, cleanTmp, renderGraphHtml } from './diff';
+import { shakeApp, type Files, type Shaken } from './engine';
+import { assertCompiles, assertSameApp, cleanTmp } from './diff';
 import { memGraph } from './mem-graph';
-import { loadNativeAddon } from './native-addon';
 
 // Every way the engine once removed (or rewrote) code the program still needed.  Each
-// case renders the unshaken program and the shaken one and compares the HTML, on both
-// engines, and names something that DOES fold next to the hazard — so a case cannot
+// case renders the unshaken program and the shaken one and compares the HTML, and names
+// something that DOES fold next to the hazard — so a case cannot
 // pass by shaking nothing.  Where the HTML of a first render cannot show the bug (a
 // write on click, a transition, a stylesheet), the case asserts on the emitted source.
 
 afterAll(() => cleanTmp());
-
-type Files = Record<string, string>;
-
-const native = loadNativeAddon<Parameters<typeof shakeInputNative>[0]>();
-const ownSize = tryLoadRsvelteOwnSize()!;
-const rsvelteParse = tryLoadRsvelteParser()!;
-
-interface Shaken {
-  files: Files;
-  /** Specialized copies, keyed by the specifier their owner imports. */
-  variants: Files;
-}
 
 interface Case {
   /** Written without the leading `/` every id has. */
@@ -61,59 +41,18 @@ const HEAVY = `<div>HEAVY</div>${'<p>enough markup to be worth a specialized cop
 const CORRELATED = `{#if a === 1 && b === 1}<Heavy/>{/if}`;
 const PAIR = `<Widget a={0} b={1}/><Widget a={1} b={0}/>`;
 
-const variantSpecifier = (id: string): string => id.replace(/::v(\d+)$/, '?shaker_variant=$1');
-
-async function shakeJs(files: Files, mono: MonomorphizeOptions, parse?: Parse): Promise<Shaken> {
-  const { resolve, readFile } = memGraph(files);
-  const out = await svelteShakerWithMono(
-    '/App.svelte',
-    resolve,
-    readFile,
-    mono,
-    variantSpecifier,
-    parse,
-    undefined,
-    ownSize,
-  );
-  const variants = [...out.mono.variants.values()].map((v) => [variantSpecifier(v.id), v.code]);
-  return { files: out.files, variants: Object.fromEntries(variants) as Files };
-}
-
-async function shakeNative(files: Files, mono: MonomorphizeOptions): Promise<Shaken> {
-  const { resolve, readFile } = memGraph(files);
-  const input = await buildAnalyzeInput('/App.svelte', resolve, readFile);
-  const out = shakeInputNative(native!, input, mono);
-  return { files: out.files, variants: Object.fromEntries(out.variants) };
-}
-
-/** Render `/App.svelte`, with every specialized copy laid out as a component of its own. */
-async function html({ files, variants }: Shaken): Promise<string> {
-  const flat: Files = {};
-  const nameOf = (spec: string): string =>
-    `.${spec.replace(/^(.*)\.svelte\?shaker_variant=(\d+)$/, '$1_v$2.svelte')}`;
-  for (const [id, code] of Object.entries({ ...files, ...variants })) {
-    flat[nameOf(id)] = Object.keys(variants).reduce(
-      (text, spec) => text.replaceAll(JSON.stringify(spec), JSON.stringify(nameOf(spec))),
-      code,
-    );
-  }
-  const { './App.svelte': source, ...deps } = flat;
-  return renderGraphHtml({ specifier: './App.svelte', source: source! }, deps, {});
-}
-
 function verify(cases: Record<string, Case>): void {
   for (const [name, { files, gone, kept = {}, mono = false, check }] of Object.entries(cases)) {
-    const input = Object.fromEntries(Object.entries(files).map(([id, c]) => [`/${id}`, c]));
-    const options: MonomorphizeOptions = { enabled: mono, maxVariants: 8, minSavings: 0 };
-
     it(name, async () => {
-      const out = await shakeJs(input, options);
-      for (const [id, code] of Object.entries({ ...out.files, ...out.variants })) {
-        assertCompiles(code, id);
-      }
+      const input = Object.fromEntries(Object.entries(files).map(([id, c]) => [`/${id}`, c]));
+      const { resolve, readFile } = memGraph(input);
+      const out = await shakeApp('/App.svelte', resolve, readFile, mono);
       // The oracle renders `.svelte` files only; a barrel case asserts on the source.
-      if (Object.keys(input).every((id) => id.endsWith('.svelte')))
-        expect(await html(out)).toBe(await html({ files: input, variants: {} }));
+      if (Object.keys(input).every((id) => id.endsWith('.svelte'))) {
+        await assertSameApp(input, out);
+      } else {
+        for (const [id, code] of Object.entries(out.files)) assertCompiles(code, id);
+      }
       // Specialized copies replace the component they came from.
       const specialized = Object.keys(out.variants).map((spec) => spec.split('?')[0]);
       const live = Object.entries(out.files).filter(([id]) => !specialized.includes(id));
@@ -123,11 +62,6 @@ function verify(cases: Record<string, Case>): void {
         for (const text of texts) expect(out.files[`/${id}`]).toContain(text);
       }
       check?.(out);
-      expect(await shakeJs(input, options, rsvelteParse)).toEqual(out);
-    });
-
-    it.skipIf(!native)(`${name} (native)`, async () => {
-      expect(await shakeNative(input, options)).toEqual(await shakeJs(input, options));
     });
   }
 }

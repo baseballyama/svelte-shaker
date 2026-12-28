@@ -17,7 +17,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
@@ -26,6 +26,7 @@ jobs:
           node-version: 26.15.1
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/build-wasm-engine
       # The playground imports the engine; build its dist first.
       - run: pnpm --filter svelte-shaker build
       - run: pnpm --filter site build

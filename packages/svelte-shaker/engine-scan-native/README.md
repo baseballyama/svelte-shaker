@@ -1,23 +1,19 @@
 # svelte-shaker-engine-scan-native
 
-The **native (napi) engine** of [svelte-shaker](https://github.com/baseballyama/svelte-shaker).
-`svelte-shaker` installs it as an optional dependency and uses it when a binary for the
-platform loads; otherwise it falls back to its JS engine. It is not meant to be used
-directly.
+The engine of [svelte-shaker](https://github.com/baseballyama/svelte-shaker) as a native (napi)
+addon. `svelte-shaker` installs it as an optional dependency and uses it when a binary for the
+platform loads; otherwise it runs the same code as WebAssembly, which is slower. It is not
+meant to be used directly.
 
-A `ShakeSession` parses every component with
+A `ShakeSession` links the module graph, parses every component with
 [rsvelte](https://github.com/baseballyama/rsvelte) in parallel, keeps the ASTs in Rust, and
-runs the whole-program shake of [`engine-rs`](../engine-rs) over them. Only sources, resolved
-edges and edits cross the JS boundary. `index.d.ts` documents the calls.
+runs the whole-program shake of [`engine-rs`](../engine-rs) over them. Only sources and
+decisions cross the JS boundary. `index.d.ts` documents the calls.
 
-## Soundness
-
-- `tests/native-full-shake.test.ts` pins the output byte-for-byte to the JS engine, and
-  `tests/native-link-parity.test.ts` pins `linkGraph` to the JS linker on random graphs.
-- A component rsvelte cannot parse is reported as a parse error, and the caller then uses the
-  JS engine for the whole program.
+- A component rsvelte cannot parse stays as written, and so does everything it imports.
 - Running out of stack would abort the Node process, so a component whose AST nests more than
-  1,000 levels is a parse error too, and every walk runs on threads with room for that depth.
+  1,000 levels counts as one that cannot be parsed, and every walk runs on threads with room
+  for that depth.
 
 ## Build
 
@@ -29,8 +25,8 @@ finds the `target/{release,debug}` cdylib automatically for local dev / tests:
 cargo build --release        # from this directory
 ```
 
-The same crate builds as WebAssembly, for platforms without a prebuilt addon and for the
-browser. `src/wasm-engine.ts` of `svelte-shaker` drives it; the plugin does not use it yet.
+The same crate builds as the WebAssembly module that `svelte-shaker` ships, for platforms
+without a prebuilt addon and for the browser. `src/wasm-engine.ts` drives it.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -72,7 +68,7 @@ Prerequisites for the tokenless publish:
 
 This package is not a pnpm workspace package, so changesets never bumps it: its
 version is maintained by hand, in lockstep with the engine API generation. Its
-**minor version is `engine_api_version()`** (0.4.x speaks API 4, 0.5.x speaks API 5),
+**minor version is `engine_api_version()`** (0.5.x speaks API 5, 0.6.x speaks API 6),
 and the wrapper's `optionalDependencies` range (`~0.N.0` in
 `packages/svelte-shaker/package.json`) targets that minor.
 `tests/native-version-lockstep.test.ts` fails if the API is bumped without both. Publish

@@ -1,163 +1,32 @@
-import { existsSync, readdirSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { join, resolve as resolvePath } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import {
-  buildAnalyzeInput,
-  svelteShakerWithMono,
-  type ComponentId,
-  type MonomorphizeOptions,
-} from '../src/index';
-import { revertCascade } from '../src/revert-cascade';
-import { tryLoadRsvelteOwnSize } from '../src/rsvelte-parse';
-import { fsReadFile, fsResolve } from '../src/scan';
-import { loadNativeAddon, TESTS_WASM } from './native-addon';
-import { memGraph } from './mem-graph';
+import type { EngineSession, LoadedProgram } from '../src/engine';
+import { loadEngine } from '../src/node-engine';
+import { monoOptions } from '../src/options';
+import { graphOf, shakeApp, type Files, type Shaken } from './engine';
 import { assertCompiles, cleanTmp } from './diff';
+import { memGraph } from './mem-graph';
+import { TESTS_WASM } from './wasm';
 
-// The native chatty full-shake (Round 2) must produce byte-for-byte the SAME output
-// as the TS `svelteShakerWithMono` — the audited, differential-SSR-tested reference.
-// The native path parses with rsvelte and shakes in-process through the engine-rs
-// cores, computing the monomorphization size proxy IN RUST (rsvelte's client codegen)
-// — nothing crosses back to a JS compiler. The TS reference measures its proxy
-// with `@rsvelte/compiler`, whose older code generator gives other byte counts, so this
-// also pins that both proxies lead the gate to the same decision here. This is the M2
-// gate: over the whole fixture/example/e2e corpus, native `files` AND its
-// variant set must equal the TS engine, with monomorphization on and off.
-interface ShakeSession {
-  parse: (inputJson: string) => string;
-  shake: (configJson: string) => string;
-}
-interface NativeAddon {
-  ShakeSession: new () => ShakeSession;
-}
-const addon = loadNativeAddon<NativeAddon>();
+// What the engine has to get right about source text and across components, and the
+// contract of its session.
 
 afterAll(() => cleanTmp());
 
-const MONO_ON: MonomorphizeOptions = { enabled: true, maxVariants: 8, minSavings: 0 };
-const MONO_OFF: MonomorphizeOptions = { enabled: false, maxVariants: 8, minSavings: 0 };
-
-// The TS reference's size proxy, measured with `@rsvelte/compiler` — the JS-side
-// counterpart of the native engine's in-Rust `session::own_size`.
-const ownSize = tryLoadRsvelteOwnSize() ?? ((): number | null => null);
-
-/** `<childId>::v<n>` -> `<childId>?shaker_variant=<n>` (mirrors vite.ts). */
-function variantSpecifier(variantId: string): string {
-  const sep = variantId.lastIndexOf('::v');
-  return `${variantId.slice(0, sep)}?shaker_variant=${variantId.slice(sep + 3)}`;
-}
-
-type Shaken = { files: Record<string, string>; variants: Record<string, string> };
-
-async function tsShake(entry: ComponentId, mono: MonomorphizeOptions): Promise<Shaken> {
-  const result = await svelteShakerWithMono(
-    entry,
-    fsResolve,
-    fsReadFile,
-    mono,
-    variantSpecifier,
-    undefined,
-    undefined,
-    ownSize,
-  );
-  const variants: Record<string, string> = {};
-  for (const v of result.mono.variants.values()) variants[variantSpecifier(v.id)] = v.code;
-  return { files: result.files, variants };
-}
-
-/**
- * The native chatty path, mirroring the future vite wiring: JS builds the resolved
- * graph, the Session retains the ASTs and shakes, and the OUTER svelte/compiler
- * revert cascade (the authority) force-bails any residual unparseable output. The
- * Session runs its own inner rsvelte cascade, so for valid programs this outer loop
- * settles in one pass.
- */
-async function nativeShake(
-  entry: ComponentId | ComponentId[],
-  mono: MonomorphizeOptions,
-  resolve = fsResolve,
-  readFile = fsReadFile,
-): Promise<Shaken> {
-  const input = await buildAnalyzeInput(entry, resolve, readFile);
-  const session = new addon!.ShakeSession();
-  session.parse(JSON.stringify({ files: input.files.map((f) => ({ id: f.id, code: f.code })) }));
-  const config = {
-    edges: input.edges,
-    entries: input.entries,
-    escaped: input.escaped ?? [],
-    mono,
-  };
-  let last!: Shaken;
-  const files = revertCascade(input.files, (forceBail) => {
-    last = JSON.parse(
-      session.shake(JSON.stringify({ ...config, forceBail: [...forceBail] })),
-    ) as Shaken;
-    return last.files;
-  });
-  return { files, variants: last.variants };
-}
-
-/**
- * Both engines over an in-memory graph, the shape the regression cases below need.
- * In-memory (rather than a golden fixture) so the FRESH, locally-built addon is
- * exercised — the separately-published binary lags engine changes — and asserts the
- * byte-identity up front, so each case only has to state what it additionally pins.
- */
-async function bothOverGraph(
-  files: Record<string, string>,
-  entry: ComponentId | ComponentId[],
-  mono: MonomorphizeOptions = MONO_OFF,
-): Promise<Shaken> {
+async function shake(files: Files, entry: string | string[], mono = false): Promise<Shaken> {
   const { resolve, readFile } = memGraph(files);
-  const result = await svelteShakerWithMono(
-    entry,
-    resolve,
-    readFile,
-    mono,
-    variantSpecifier,
-    undefined,
-    undefined,
-    ownSize,
-  );
-  const tsVariants: Record<string, string> = {};
-  for (const v of result.mono.variants.values()) tsVariants[variantSpecifier(v.id)] = v.code;
-
-  const native = await nativeShake(entry, mono, resolve, readFile);
-  expect(native.files).toEqual(result.files);
-  expect(native.variants).toEqual(tsVariants);
-  for (const [id, code] of Object.entries(native.files)) assertCompiles(code, id);
-  return native;
+  const out = await shakeApp(entry, resolve, readFile, mono);
+  for (const [id, code] of Object.entries(out.files)) assertCompiles(code, id);
+  return out;
 }
 
-const FIXTURES = resolvePath(__dirname, 'fixtures');
-
-describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () => {
-  it('monomorphization fires: variants emitted and owner rewritten (mono-correlated)', async () => {
-    const entry = join(FIXTURES, 'mono-correlated', 'input', 'App.svelte');
-    const ts = await tsShake(entry, MONO_ON);
-    const native = await nativeShake(entry, MONO_ON);
-    expect(native.files).toEqual(ts.files);
-    expect(native.variants).toEqual(ts.variants);
-    // sanity: monomorphization genuinely produced variants here
-    expect(Object.keys(ts.variants).length).toBeGreaterThan(0);
-  });
-
-  it('mono off equals the base fold (mono-correlated)', async () => {
-    const entry = join(FIXTURES, 'mono-correlated', 'input', 'App.svelte');
-    const ts = await tsShake(entry, MONO_OFF);
-    const native = await nativeShake(entry, MONO_OFF);
-    expect(native.files).toEqual(ts.files);
-    expect(native.variants).toEqual({});
-  });
-
-  it('folds exponent-boundary numbers with JS `Number#toString`, matching the TS engine', async () => {
+describe('the output', () => {
+  it('folds exponent-boundary numbers with JS `Number#toString`', async () => {
     // A folded number is turned back into source by the engine's
     // `js_number_to_string`. `format!("{n}")` diverges from JS at the spec's
     // fixed<->exponential cutoffs (`1e21 -> "1e+21"`, `1e-7 -> "1e-7"`), which would
     // emit a DIFFERENT number than the unshaken component renders. Passed as members
     // so they land in source text (`(1e+21).toLocaleString()`).
-    const { files } = await bothOverGraph(
+    const { files } = await shake(
       {
         '/App.svelte': `<script>\n  import Sub from './Sub.svelte';\n</script>\n<Sub big={1e21} small={1e-7} tiny={1e-6} plain={1e20} />`,
         '/Sub.svelte':
@@ -175,8 +44,8 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
   it('folds a >17-significant-digit literal correctly (parse-side rounding, issue #178)', async () => {
     // serde_json mis-rounds `123456789012345680000` by one ULP; the engine now
     // re-parses the literal's `raw` source with Rust's correctly-rounded
-    // `str::parse::<f64>`, so it folds the same decimal as the TS engine.
-    const { files } = await bothOverGraph(
+    // `str::parse::<f64>`, so it folds the decimal that was written.
+    const { files } = await shake(
       {
         '/App.svelte': `<script>\n  import Sub from './Sub.svelte';\n</script>\n<Sub n={123456789012345680000} />`,
         '/Sub.svelte': `<script>\n  let { n } = $props();\n</script>\n<p>{n.toLocaleString()}</p>`,
@@ -190,11 +59,10 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
   it('drops every dropped prop from an inline `$props()` type, even overlapping members', async () => {
     // `remove_type_member` emits `[a.start, b.start)` then `[a.end, b.end)` when it
     // drops the LAST type member whose predecessor is also dropped — two OVERLAPPING
-    // removes. magic-string (the TS engine) unions them, so both members go; the
-    // native `MagicEdit` used to keep the earlier one, leaving `urgent?: boolean`
-    // behind and diverging from TS. `label` stays (dynamic), so the `$props()` line
+    // removes. `MagicEdit` has to union them; it used to keep the earlier one, leaving
+    // `urgent?: boolean` behind. `label` stays (dynamic), so the `$props()` line
     // survives and the type-member path actually runs.
-    const { files } = await bothOverGraph(
+    const { files } = await shake(
       {
         '/App.svelte': `<script lang="ts">\n  import Sub from './Sub.svelte';\n  let n = Math.random();\n</script>\n<Sub label={n} />`,
         '/Sub.svelte':
@@ -210,10 +78,10 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
     expect(files['/Sub.svelte']).not.toContain('variant?: string');
   });
 
-  it('edits non-ASCII source at UTF-16 offsets, matching the TS engine', async () => {
+  it('edits non-ASCII source at UTF-16 offsets', async () => {
     // Multibyte text before/after the folded branch would corrupt a byte-indexed
-    // editor; `MagicEdit` counts UTF-16 units, so it must match the TS engine exactly.
-    const { files } = await bothOverGraph(
+    // editor; `MagicEdit` counts UTF-16 units.
+    const { files } = await shake(
       {
         '/App.svelte': `<script>\n  import Sub from './Sub.svelte';\n</script>\n<Sub />`,
         '/Sub.svelte': `<script>\n  let { hasIcon = false } = $props();\n</script>\n<p>こんにちは🌟</p>\n{#if hasIcon}<p>アイコン</p>{/if}\n<p>さようなら</p>`,
@@ -229,8 +97,8 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
   it('does not fold a TS interface-member key', async () => {
     // Mirrors transform-robustness's interface-key guard: the engine's
     // `is_non_reference` must skip a `TSPropertySignature` key, or it would corrupt
-    // `width?: number` -> `36?: number` and diverge from the TS engine.
-    const { files } = await bothOverGraph(
+    // `width?: number` -> `36?: number`.
+    const { files } = await shake(
       {
         '/App.svelte': `<script lang="ts">\n  import Child from './Child.svelte';\n</script>\n<Child />`,
         '/Child.svelte': `<script lang="ts">\n  interface Props {\n    width?: number;\n    height?: number;\n  }\n  const { width = 36, height = 20 }: Props = $props();\n</script>\n<p>{width}{height}</p>`,
@@ -241,13 +109,10 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
     expect(files['/Child.svelte']).not.toContain('36?: number');
   });
 
-  it('folds through TS assertions identically to the TS engine (issue #150)', async () => {
-    // svelte/compiler keeps `'chips' as const` / `8 as const` as TS assertion nodes,
-    // so the engine sees them too. Its evaluator (call-site value) and its
-    // `literal_default` (never-passed default) must both read through the erased
-    // assertion exactly like the TS engine, or the two byte-diverge on `lang="ts"`
-    // apps. `pattern` folds from the call site; `size` from its `as const` default.
-    const { files } = await bothOverGraph(
+  it('folds through TS assertions (issue #150)', async () => {
+    // The evaluator (call-site value) and `literal_default` (never-passed default)
+    // must both read through the erased assertion. `pattern` folds from the call site; `size` from its `as const` default.
+    const { files } = await shake(
       {
         '/App.svelte': `<script lang="ts">\n  import Child from './Child.svelte';\n</script>\n<Child pattern={'chips' as const} />`,
         '/Child.svelte':
@@ -267,10 +132,9 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
   it('sees a write made through a TS assertion target (issue #183)', async () => {
     // `count!++` / `count! += 1` are writes, so `count` is not a constant and
     // nothing may fold. rsvelte used to serialize a TS-wrapped assignment target
-    // as `null`, hiding the write from `collect_written`, so the native engine
-    // folded `n` to `0` and the counter froze on screen — a soundness break the
-    // TS engine (svelte/compiler's AST) never had.
-    const { files } = await bothOverGraph(
+    // as `null`, hiding the write from `collect_written`, so the engine folded `n` to
+    // `0` and the counter froze on screen.
+    const { files } = await shake(
       {
         '/App.svelte':
           `<script lang="ts">\n  import Child from './Child.svelte';\n  let count = $state(0);\n  let step = $state(1);\n` +
@@ -286,13 +150,13 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
     expect(files['/App.svelte']).toContain('<Child n={count} s={step} />');
   });
 
-  it('keeps props read implicitly, identically to the TS engine (issue #202)', async () => {
+  it('keeps props read implicitly (issue #202)', async () => {
     // `$store`, `style:name`, `<name/>` / `<name.X/>` and `use:`/`transition:`/
-    // `animate:` read a prop without an expression identifier. Both engines must
+    // `animate:` read a prop without an expression identifier. The engine must
     // keep such a prop declared (it is read) and refuse to fold one whose read
     // survives — but still fold `d`, whose only implicit read sits in the arm its
     // own fold deletes, and `w`, whose `style:w` shorthand substitution expands.
-    const { files } = await bothOverGraph(
+    const { files } = await shake(
       {
         '/App.svelte':
           `<script>\n  import Child from './Child.svelte';\n  import Leaf from './Leaf.svelte';\n` +
@@ -313,12 +177,12 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
     expect(files['/Child.svelte']).not.toContain('{#if d}');
   });
 
-  it('demotes an implicitly read constant to a one-value narrow set, identically to the TS engine', async () => {
+  it('demotes an implicitly read constant to a one-value narrow set', async () => {
     // B's `act` collapses to `undefined` but `use:act` is live, so it stays
     // declared; as a one-value set it must still kill `{#if act === 5}` (and A's
-    // `x` then folds to 1) in both engines, or the fixpoint oscillates. C covers
+    // `x` then folds to 1), or the fixpoint oscillates. C covers
     // the singleton deciding a bare `!a` exactly like the constant would.
-    const { files } = await bothOverGraph(
+    const { files } = await shake(
       {
         '/App.svelte': `<script>import A from './A.svelte'; import B from './B.svelte'; import C from './C.svelte'; let { f = false } = $props();</script><A x={1} /><B flag={f} /><C a={true} />`,
         '/A.svelte': `<script>import B from './B.svelte'; let { x } = $props();</script><p>A{x}</p>{#if x === 2}<B act={null} />{/if}`,
@@ -326,18 +190,18 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
         '/C.svelte': `<script>let { a, b, s } = $props();</script><div use:a>hi</div>{#if !a}<b.Root />{/if}{#if s === 5}<em>five</em>{/if}<p>{$s}</p>`,
       },
       '/App.svelte',
-      MONO_ON,
+      true,
     );
     expect(files['/B.svelte']).not.toContain('act === 5');
     expect(files['/C.svelte']).toContain('let { a, s } = $props();');
   });
 
-  it('never specializes an owner whose call sites the base edits, identically to the TS engine', async () => {
+  it('never specializes an owner whose call sites the base edits', async () => {
     // A variant is rendered by the body pass alone, so it would keep `<Grand v={"a"} />`
     // (and `u="x"`) after Grand dropped `v` (folded) / `u` (unread) — and Grand's
-    // `...rest` would render them. Both engines must decline to specialize Mid.
+    // `...rest` would render them. The engine must decline to specialize Mid.
     const heavy = Array.from({ length: 40 }, (_, i) => `<span>heavy ${i}</span>`).join('');
-    const { files, variants } = await bothOverGraph(
+    const { files, variants } = await shake(
       {
         '/App.svelte': `<script>import Mid from './Mid.svelte';</script><Mid a={0} b={1} x="a" /><Mid a={1} b={0} x="a" />`,
         '/Mid.svelte':
@@ -347,16 +211,16 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
         '/Heavy.svelte': `<script>let { n = 0 } = $props();</script><div>${heavy}</div>`,
       },
       '/App.svelte',
-      MONO_ON,
+      true,
     );
     expect(variants).toEqual({});
     expect(files['/Mid.svelte']).toContain('<Grand />');
   });
 
-  it('removes a forwarded demoted constant with the prop it folds, identically to the TS engine', async () => {
+  it('removes a forwarded demoted constant with the prop it folds', async () => {
     // Mid's `s` is a one-value narrow set; Grand folds `v` from it, so `v={s}` must
     // go too or it lands in Grand's `...rest` (`<p v="a">`).
-    const { files } = await bothOverGraph(
+    const { files } = await shake(
       {
         '/App.svelte': `<script>import Mid from './Mid.svelte'; let { f = false } = $props();</script><Mid s="a" flag={f} />`,
         '/Mid.svelte': `<script>import Grand from './Grand.svelte'; let { s, flag } = $props();</script>{#if flag}<div use:s>x</div>{/if}<Grand v={s} />`,
@@ -367,12 +231,11 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
     expect(files['/Mid.svelte']).toContain('<Grand />');
   });
 
-  it('matches the TS engine on an interprocedural pass-through (docs §13.1)', async () => {
+  it('folds an interprocedural pass-through (docs §13.1)', async () => {
     // App -> Mid -> Child: `variant` folds in Mid, so the forwarded
     // `<Child variant={variant}/>` must fold in Child too and its attribute be
-    // removed. The fixpoint's owner-env evaluation must match the TS engine
-    // byte-for-byte — including a ternary and a pure-literal forward.
-    const { files } = await bothOverGraph(
+    // removed — including a ternary and a pure-literal forward.
+    const { files } = await shake(
       {
         '/App.svelte': `<script>\n  import Mid from './Mid.svelte';\n</script>\n<Mid variant="primary" />`,
         '/Mid.svelte':
@@ -387,7 +250,6 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
       },
       '/App.svelte',
     );
-    // The pass-through actually fired (both engines agree on this, in the helper).
     expect(files['/Child.svelte']).not.toMatch(/let \{ variant/);
     expect(files['/Mid.svelte']).not.toContain('variant=');
     expect(files['/Leaf.svelte']).not.toMatch(/let \{ k/);
@@ -395,8 +257,8 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
 
   it('propagates a deep pass-through chain past the old fixpoint cap', async () => {
     // A 14-stage forwarding chain needs more propagation rounds than the old fixed
-    // cap of 10. Both engines scale the fixpoint bound with the component count, so
-    // the deepest fold (S14) must reach the leaf identically — byte-for-byte.
+    // cap of 10. The fixpoint bound scales with the component count, so the deepest
+    // fold (S14) must reach the leaf.
     const graph: Record<string, string> = {
       '/App.svelte': `<script>\n  import S1 from './S1.svelte';\n</script>\n<S1 v="go" />\n`,
     };
@@ -409,20 +271,19 @@ describe.skipIf(!addon)('native ShakeSession matches svelteShakerWithMono', () =
       `<script>\n  let { v = 'stop' } = $props();\n</script>\n` +
       `{#if v === 'go'}<b>GO</b>{:else}<i>stop</i>{/if}\n`;
 
-    const { files } = await bothOverGraph(graph, '/App.svelte');
-    // The fold reached the leaf in both engines: dead arm gone, prop dropped.
+    const { files } = await shake(graph, '/App.svelte');
+    // The fold reached the leaf: dead arm gone, prop dropped.
     expect(files['/S14.svelte']).toContain('<b>GO</b>');
     expect(files['/S14.svelte']).not.toContain('stop</i>');
     expect(files['/S14.svelte']).not.toMatch(/let \{ v/);
   });
 });
 
-describe.skipIf(!addon)('native ShakeSession under a changing file set', () => {
-  it('stays byte-identical to the TS engine across an edit/add/remove sequence', async () => {
+describe('a program whose set of files changes', () => {
+  it('is decided afresh across an edit/add/remove sequence', async () => {
     // The whole-program cascade must re-converge when the FILE SET moves, not just
     // when a file's contents do: a new caller passing a different value un-shakes a
-    // child, and removing it re-shakes. A build re-runs the crawl and a fresh
-    // ShakeSession per build, so that is what this drives — one session per step.
+    // child, and removing it re-shakes.
     const APP_NO_ICON = `<script>\n  import Sub from './Sub.svelte';\n</script>\n<Sub />`;
     const APP_ICON = `<script>\n  import Sub from './Sub.svelte';\n</script>\n<Sub hasIcon={true} />`;
     const APP_NO_SUB = `<script>\n  import Sub from './Sub.svelte';\n</script>\n<p>hi</p>`;
@@ -433,7 +294,7 @@ describe.skipIf(!addon)('native ShakeSession under a changing file set', () => {
     // Every `.svelte` in the set is an entry, so a file reachable from nothing (an
     // orphaned `/Other.svelte`) still contributes its call sites — as in a real crawl.
     const step = async (): Promise<Shaken> =>
-      bothOverGraph(
+      shake(
         graph,
         Object.keys(graph).filter((f) => f.endsWith('.svelte')),
       );
@@ -463,54 +324,36 @@ describe.skipIf(!addon)('native ShakeSession under a changing file set', () => {
   });
 });
 
-describe.skipIf(!addon)('native ShakeSession revert / parse-error semantics', () => {
-  it('force-bails a component: its output is its untouched original', async () => {
-    // The revert cascade's tool is `forceBail`; a bailed component folds nothing, so
-    // its emitted source equals its original byte-for-byte (docs REVERT_REASON).
-    const { resolve, readFile } = memGraph({
+describe('a session', () => {
+  const NO_MONO = monoOptions(false);
+  const open = (files: Files): { session: EngineSession; program: LoadedProgram } => {
+    const { resolve, readFile } = memGraph(files);
+    const graph = graphOf(Object.keys(files), resolve, readFile);
+    const session = new (loadEngine().ShakeSession)();
+    return { session, program: JSON.parse(session.load(JSON.stringify({ graph, preserved: [] }))) };
+  };
+  const shaken = (session: EngineSession, forceBail: string[] = []): Files =>
+    JSON.parse(session.shake(JSON.stringify({ mono: NO_MONO, forceBail }))).changed;
+
+  it('leaves the components it is told to alone, for one shake', () => {
+    const { session } = open({
       '/App.svelte': "<script>import Sub from './Sub.svelte';</script>\n<Sub hasIcon={false} />",
       '/Sub.svelte':
         '<script>let { hasIcon = false } = $props();</script>\n{#if hasIcon}<i>x</i>{/if}\n<p>base</p>',
     });
-    const input = await buildAnalyzeInput('/App.svelte', resolve, readFile);
-    const session = new addon!.ShakeSession();
-    session.parse(JSON.stringify({ files: input.files.map((f) => ({ id: f.id, code: f.code })) }));
-    const base = {
-      edges: input.edges,
-      entries: input.entries,
-      escaped: input.escaped ?? [],
-      mono: MONO_OFF,
-    };
-
-    const bailed = JSON.parse(
-      session.shake(JSON.stringify({ ...base, forceBail: ['/Sub.svelte'] })),
-    ) as Shaken;
-    // Force-bailed Sub is untouched...
-    expect(bailed.files['/Sub.svelte']).toBe(readFile('/Sub.svelte'));
-    // ...and without the bail, Sub folds (the dead `{#if}` arm is removed), so the
-    // two differ — confirming the bail actually suppressed a real fold.
-    const folded = JSON.parse(session.shake(JSON.stringify(base))) as Shaken;
-    expect(folded.files['/Sub.svelte']).not.toBe(bailed.files['/Sub.svelte']);
-    expect(folded.files['/Sub.svelte']).not.toContain('hasIcon');
+    expect(shaken(session, ['/Sub.svelte'])).toEqual({});
+    expect(shaken(session)['/Sub.svelte']).not.toContain('hasIcon');
   });
 
-  it('a file that rsvelte cannot parse is flagged parseError, and the JS crawl throws', async () => {
-    // A syntactically invalid `.svelte`. The JS `buildAnalyzeInput` (which the native
-    // chatty path uses to resolve edges) throws when it reaches the file — so the
-    // whole path throws identically. `ShakeSession.parse` never throws; it flags the
-    // file `parseError`, the signal the driver turns into the same failure.
-    const invalid = '<script>let { a = } = $props()</script>\n{#if}';
-    const { resolve, readFile } = memGraph({
-      '/App.svelte': "<script>import Bad from './Bad.svelte';</script>\n<Bad />",
-      '/Bad.svelte': invalid,
+  it('keeps what a component it cannot parse may use', () => {
+    // svelte/compiler takes the number, the engine does not.
+    const { session, program } = open({
+      '/App.svelte': `<script>import W from './W.svelte';</script><W on={1e999} />`,
+      '/W.svelte': `<script>let { on } = $props();</script>{#if on === 1}ON{/if}`,
     });
-    await expect(buildAnalyzeInput('/App.svelte', resolve, readFile)).rejects.toThrow();
-
-    const session = new addon!.ShakeSession();
-    const facts = JSON.parse(
-      session.parse(JSON.stringify({ files: [{ id: '/Bad.svelte', code: invalid }] })),
-    ) as { files: { id: string; parseError: boolean }[] };
-    expect(facts.files[0]!.parseError).toBe(true);
+    expect(program.unparsed).toEqual(['/App.svelte']);
+    expect(program.escaped).toEqual(['/W.svelte']);
+    expect(shaken(session)).toEqual({});
   });
 
   // Running out of stack aborts the process, so a deeper AST must be refused up front.  In
@@ -518,68 +361,36 @@ describe.skipIf(!addon)('native ShakeSession revert / parse-error semantics', ()
   it.each([
     ['markup', '<div>'.repeat(5_000) + '</div>'.repeat(5_000)],
     ['an expression', `<p>{${Array(5_000).fill('a').join('+')}}</p>`],
-  ])('reports a parse error for %s nested too deeply to walk', (_what, code) => {
-    const parse = (): string =>
-      new addon!.ShakeSession().parse(JSON.stringify({ files: [{ id: '/Deep.svelte', code }] }));
+  ])('does not parse %s nested too deeply to walk', (_what, code) => {
+    const facts = {
+      imports: [],
+      untrackedSources: [],
+      memberTags: [],
+      namespaceValueUses: [],
+      hasHiddenCallers: false,
+    };
+    const base = { id: '/Deep.svelte', kind: 'svelte', entry: false, live: true };
+    const module = { ...base, code, facts, imports: [], resolved: {} };
+    const input = JSON.stringify({
+      graph: { environments: [{ modules: [module] }] },
+      preserved: [],
+    });
+    const session = new (loadEngine().ShakeSession)();
     if (TESTS_WASM) {
-      expect(parse).toThrow(RangeError);
+      expect(() => session.load(input)).toThrow(RangeError);
       return;
     }
-    expect(JSON.parse(parse())).toEqual({ files: [{ id: '/Deep.svelte', parseError: true }] });
+    expect(JSON.parse(session.load(input)).unparsed).toEqual(['/Deep.svelte']);
   });
 
   it('shakes a component whose AST nests hundreds of levels', () => {
     const sum = Array(400).fill('a').join('+');
-    const code = `<script>let { a, b = 1 } = $props();</script><p>{${sum}}</p>{#if b === 2}gone{/if}`;
-    const app = "<script>import C from './C.svelte';</script><C a={Math.random()} />";
-    const session = new addon!.ShakeSession();
-    session.parse(
-      JSON.stringify({
-        files: [
-          { id: '/App.svelte', code: app },
-          { id: '/C.svelte', code },
-        ],
-      }),
-    );
-    const edge = {
-      from: '/App.svelte',
-      local: 'C',
-      to: '/C.svelte',
-    };
-    const out = JSON.parse(
-      session.shake(JSON.stringify({ edges: [edge], entries: ['/App.svelte'], escaped: [] })),
-    ) as Shaken;
-    expect(out.files['/C.svelte']).toContain(sum);
-    expect(out.files['/C.svelte']).not.toContain('gone');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Corpus sweep: every golden fixture + example + e2e, with mono ON and OFF.
-// ---------------------------------------------------------------------------
-
-const fixtureEntries = readdirSync(FIXTURES, { withFileTypes: true })
-  .filter((d) => d.isDirectory())
-  .map((d) => join(FIXTURES, d.name, 'input', 'App.svelte'))
-  .filter((p) => existsSync(p));
-
-const exampleE2eEntries = [
-  fileURLToPath(new URL('../../example/src/App.svelte', import.meta.url)),
-  fileURLToPath(new URL('../../e2e/src/App.svelte', import.meta.url)),
-].filter((p) => existsSync(p));
-
-const entries = [...fixtureEntries, ...exampleE2eEntries];
-
-describe.skipIf(!addon)('native ShakeSession matches the TS engine across the corpus', () => {
-  for (const entry of entries) {
-    const label = entry.split('/fixtures/')[1] ?? entry.split('/packages/')[1] ?? entry;
-    it(`${label}: files + variants match (mono on & off)`, async () => {
-      for (const mono of [MONO_ON, MONO_OFF]) {
-        const ts = await tsShake(entry, mono);
-        const native = await nativeShake(entry, mono);
-        expect(native.files, `${label} files (mono=${mono.enabled})`).toEqual(ts.files);
-        expect(native.variants, `${label} variants (mono=${mono.enabled})`).toEqual(ts.variants);
-      }
+    const { session } = open({
+      '/App.svelte': "<script>import C from './C.svelte';</script><C a={Math.random()} />",
+      '/C.svelte': `<script>let { a, b = 1 } = $props();</script><p>{${sum}}</p>{#if b === 2}gone{/if}`,
     });
-  }
+    const code = shaken(session)['/C.svelte'];
+    expect(code).toContain(sum);
+    expect(code).not.toContain('gone');
+  });
 });

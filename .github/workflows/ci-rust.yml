@@ -1,13 +1,8 @@
-# Compile the Rust crates on every change to them.
+# Build the Rust crates natively and run every test on the result.
 #
-# The engine core (`engine-rs`) and the native napi scanner (`engine-scan-native`)
-# are built only by the release / prebuild workflows, so the main CI never touched
-# them. That let a napi/napi-derive version skew (#127) silently break a fresh
-# `cargo build` — it shipped unnoticed because the published binaries predated the
-# bump. This job compiles both crates on every Rust change so that can't recur.
-#
-# Path-filtered so it runs only when the crates (or this file) change; it is not a
-# required check for JS-only PRs.
+# `ci.yml` tests the engine as WebAssembly.  This job adds what only a native build shows: that
+# the napi crate compiles at all (a napi / napi-derive skew once broke it unnoticed, #127),
+# the size of the binary, and the behaviour of the addon.
 name: CI (Rust)
 
 on:
@@ -16,29 +11,15 @@ on:
     paths:
       - 'packages/svelte-shaker/engine-rs/**'
       - 'packages/svelte-shaker/engine-scan-native/**'
-      - 'packages/svelte-shaker/tests/native-*.test.ts'
-      - 'packages/svelte-shaker/tests/vite.test.ts'
-      - 'packages/svelte-shaker/tests/module-callsite-vite.test.ts'
-      - 'packages/svelte-shaker/tests/native-addon.ts'
-      - 'packages/svelte-shaker/tests/native-link.ts'
-      - 'packages/svelte-shaker/tests/link.test.ts'
-      - 'packages/svelte-shaker/tests/engine-soundness.test.ts'
-      - 'packages/svelte-shaker/tests/wasm-engine.test.ts'
-      - 'packages/svelte-shaker/src/wasm-engine.ts'
+      - 'packages/svelte-shaker/src/**'
+      - 'packages/svelte-shaker/tests/**'
       - '.github/workflows/ci-rust.yml'
   pull_request:
     paths:
       - 'packages/svelte-shaker/engine-rs/**'
       - 'packages/svelte-shaker/engine-scan-native/**'
-      - 'packages/svelte-shaker/tests/native-*.test.ts'
-      - 'packages/svelte-shaker/tests/vite.test.ts'
-      - 'packages/svelte-shaker/tests/module-callsite-vite.test.ts'
-      - 'packages/svelte-shaker/tests/native-addon.ts'
-      - 'packages/svelte-shaker/tests/native-link.ts'
-      - 'packages/svelte-shaker/tests/link.test.ts'
-      - 'packages/svelte-shaker/tests/engine-soundness.test.ts'
-      - 'packages/svelte-shaker/tests/wasm-engine.test.ts'
-      - 'packages/svelte-shaker/src/wasm-engine.ts'
+      - 'packages/svelte-shaker/src/**'
+      - 'packages/svelte-shaker/tests/**'
       - '.github/workflows/ci-rust.yml'
   workflow_dispatch:
 
@@ -81,66 +62,15 @@ jobs:
         working-directory: packages/svelte-shaker/engine-rs
         run: cargo test --release
 
-      # Run the native byte-identity tests against the freshly built addon, so a Rust
-      # change that breaks native/JS parity fails HERE. The main `pnpm test` (ci.yml)
-      # runs these too, but there the addon isn't built, so they skipIf(!addon) — an
-      # assertion-free green. Building the addon above (its `target/release` cdylib is
-      # what `index.cjs` loads) makes them actually execute; the guard below fails loudly
-      # if the addon still didn't load, so the suite can never silently skip green.
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6 — version comes from package.json "packageManager"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24.22.2
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Guard — the native addon must load
+      # The published addon may be installed as well; what must be tested is the one built here.
+      - name: Guard — the addon built above must load
         working-directory: packages/svelte-shaker
-        run: >
-          node -e "const a=require('./engine-scan-native/index.cjs');
-          if(typeof a.ShakeSession!=='function'||typeof a.linkGraph!=='function'){
-          console.error('native addon failed to load — the byte-identity tests would skip green');
-          process.exit(1);}"
-      - name: Native byte-identity tests
-        working-directory: packages/svelte-shaker
-        run: >
-          pnpm exec vitest run
-          tests/native-engine.test.ts
-          tests/native-full-shake.test.ts
-          tests/link.test.ts
-          tests/native-link-parity.test.ts
-          tests/vite.test.ts
-          tests/module-callsite-vite.test.ts
-
-  # The same crate as WebAssembly, held to the same tests.
-  wasm:
-    name: WebAssembly build + test
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Build
-        working-directory: packages/svelte-shaker/engine-scan-native
-        run: cargo build --release --target wasm32-unknown-unknown
-
-      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: 24.22.2
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Test
-        working-directory: packages/svelte-shaker
-        env:
-          SHAKER_TEST_ENGINE: wasm
-        run: >
-          pnpm exec vitest run
-          tests/wasm-engine.test.ts
-          tests/engine-soundness.test.ts
-          tests/native-full-shake.test.ts
-          tests/link.test.ts
-          tests/native-link-parity.test.ts
+        run: node -e "require('./engine-scan-native/index.cjs').engineApiVersion()"
+      - name: Test (engine)
+        run: pnpm test

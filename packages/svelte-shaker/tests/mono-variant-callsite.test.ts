@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { svelteShakerWithMono } from '../src/index';
-import { assertCompiles, cleanTmp, renderGraphHtml } from './diff';
+import { shakeApp } from './engine';
+import { assertSameApp, cleanTmp } from './diff';
 import { memGraph } from './mem-graph';
 
 afterAll(() => cleanTmp());
@@ -13,16 +13,10 @@ afterAll(() => cleanTmp());
 // attribute lands in it and renders (`<p v="a">`).  An owner whose call sites the
 // base would edit is therefore never specialized.
 //
-// The size measure prices every variant at 0 so the net-win gate always accepts:
-// these tests exercise eligibility, not the gate.
+// `minSavings` lets every copy pay off, so these tests exercise eligibility, not the gate.
 // ----------------------------------------------------------------------
 
-const ON = { enabled: true, maxVariants: 8, minSavings: 0 } as const;
-const variantsFree = (id: string, source: string): number =>
-  id.includes('::v') ? 0 : source.length;
-/** `/Mid.svelte::v0` -> `./Mid__v0.svelte`, a graph-local module the owner imports. */
-const variantSpecifier = (id: string): string =>
-  `./${id.slice(1).replace('.svelte::v', '__v')}.svelte`;
+const ALWAYS = { minSavings: -1e6 };
 
 const HEAVY =
   '<div class="heavy">' +
@@ -33,26 +27,9 @@ const HEAVY =
  * whole graph (variants included) renders the same HTML; return the variant count. */
 async function shakeSound(files: Record<string, string>): Promise<number> {
   const { resolve, readFile } = memGraph(files);
-  const res = await svelteShakerWithMono(
-    '/App.svelte',
-    resolve,
-    readFile,
-    ON,
-    variantSpecifier,
-    undefined,
-    undefined,
-    variantsFree,
-  );
-  const shaken: Record<string, string> = { ...files, ...res.files };
-  for (const v of res.mono.variants.values()) shaken[variantSpecifier(v.id).slice(1)] = v.code;
-  for (const [id, src] of Object.entries(shaken)) assertCompiles(src, id.slice(1));
-  const html = async (graph: Record<string, string>): Promise<string> => {
-    const deps: Record<string, string> = {};
-    for (const [id, src] of Object.entries(graph)) if (id !== '/App.svelte') deps[`.${id}`] = src;
-    return renderGraphHtml({ specifier: './App.svelte', source: graph['/App.svelte']! }, deps, {});
-  };
-  expect(await html(shaken)).toBe(await html(files));
-  return res.mono.variants.size;
+  const out = await shakeApp('/App.svelte', resolve, readFile, ALWAYS);
+  await assertSameApp(files, out);
+  return Object.keys(out.variants).length;
 }
 
 const MID_SCRIPT = `import Heavy from './Heavy.svelte'; import Grand from './Grand.svelte';`;

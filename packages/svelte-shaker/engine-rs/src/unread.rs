@@ -1,5 +1,5 @@
-//! Unread declared props (docs §PR7): the Rust port of unread.ts.  Where the
-//! reverse pass removes call-site inputs a child NEVER DECLARES, this removes
+//! Unread declared props.  Where the reverse pass removes call-site inputs a child
+//! NEVER DECLARES, this removes
 //! inputs a child DECLARES but never READS ({@link Model::unread_declared}):
 //!   (a) remove the side-effect-free call-site attribute (reusing the reverse
 //!       pass's rule, gated additionally on the child prop's DEFAULT being
@@ -26,7 +26,7 @@ pub(crate) struct UnreadPlan {
 
 /// A declared prop whose default, if it ran, has no observable effect (absent, a
 /// literal, or the `undefined` identifier) — so removing its call-site attribute
-/// (which makes the default run) is sound.  Mirrors `isHarmlessDefault`.
+/// (which makes the default run) is sound.
 fn is_harmless_default(default: &Value) -> bool {
     if default.is_null() {
         return true;
@@ -71,9 +71,9 @@ pub(crate) fn collect_unread(models: &[Model], models_by_id: &HashMap<&str, &Mod
         return UnreadPlan { removals, drops };
     }
 
-    // Index each effective child's declarations by external name ONCE, so neither
-    // the eligibility seed nor `classify_site` does a per-name linear `find` over
-    // `props` inside a loop (mirrors unread.ts's `declByChild`).
+        // Index each effective child's declarations by external name ONCE, so neither
+        // the eligibility seed nor `classify_site` does a per-name linear `find` over
+        // `props` inside a loop.
     let mut decl_by_child: HashMap<&str, HashMap<&str, &PropDecl>> = HashMap::new();
     for (id, names) in &effective {
         if let Some(pi) = &models_by_id[id.as_str()].props_info {

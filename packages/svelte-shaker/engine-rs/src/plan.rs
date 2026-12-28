@@ -1,7 +1,5 @@
-//! Whole-program analysis (docs/RUST-MIGRATION.md M4): the per-component plan
-//! (const-fold / narrow), the whole-program model, and the usage/plan fixpoint —
-//! the Rust port of analyze.ts's buildUsage/buildPlan/valueSetFor + dead.ts's
-//! decideChain/computeDeadSpans.  Validated by `plans == TS plans`.
+//! Whole-program analysis: the per-component plan (const-fold / narrow), the
+//! whole-program model, and the usage/plan fixpoint.
 
 use serde_json::Value;
 use hashbrown::{HashMap, HashSet};
@@ -10,6 +8,7 @@ use crate::analyze::*;
 use crate::ast::*;
 use crate::dead_code::{compute_fold_spans_ir, FoldSpans};
 use crate::eval::{Env, Literal, SetEnv};
+use crate::link::Edge;
 use crate::props::*;
 
 /// Floor for the fixpoint iteration bound (see [`fixpoint_iteration_bound`]).
@@ -57,12 +56,11 @@ impl ComponentPlan {
     pub(crate) fn const_env(&self) -> Env {
         self.const_fold.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
-    /// Every prop the plan proves constant: `const_fold` plus each one-value
-    /// `narrow` set (a fold demoted by `prune_implicitly_read_folds`). The owner env
-    /// that resolves a forwarded `<Child v={s}/>` and the one that decides whether
-    /// its attribute is removable must BOTH see it, or the child folds `v` while
-    /// `v={s}` stays and leaks into the child's `...rest`. Mirrors analyze.ts
-    /// `provenConstants`.
+        /// Every prop the plan proves constant: `const_fold` plus each one-value
+        /// `narrow` set (a fold demoted by `prune_implicitly_read_folds`). The owner env
+        /// that resolves a forwarded `<Child v={s}/>` and the one that decides whether
+        /// its attribute is removable must BOTH see it, or the child folds `v` while
+        /// `v={s}` stays and leaks into the child's `...rest`.
     pub(crate) fn proven_env(&self) -> Env {
         let mut env = self.const_env();
         for (k, v) in &self.narrow {
@@ -91,8 +89,7 @@ pub(crate) fn is_fold_blocked(model: &Model, name: &str) -> bool {
 /// excludes. Dropping the value instead would SHRINK the dead spans and break the
 /// fixpoint's monotonicity (the plans oscillate until the round cap). Should the
 /// set evaluate weaker than the constant somewhere, the spans could still shrink
-/// and expose further reads, so this repeats until stable. Mirrors analyze.ts
-/// `pruneImplicitlyReadFolds`.
+/// and expose further reads, so this repeats until stable.
 fn prune_implicitly_read_folds(model: &Model, plan: &mut ComponentPlan) {
     if model.implicit_reads.is_empty() {
         return;
@@ -130,15 +127,14 @@ fn prune_implicitly_read_folds(model: &Model, plan: &mut ComponentPlan) {
     }
 }
 
-/// Remap an env keyed by EXTERNAL prop name (`constFold` / `narrow`) to one keyed
+/// Remap an env keyed by EXTERNAL prop name (`const_fold` / `narrow`) to one keyed
 /// by the LOCAL binding name each prop introduces.  Call-site analysis and
 /// call-site attribute dropping work off the external name (`prop` in `prop:
 /// alias`), but every body/template reference uses the local name (`alias`), so
 /// substitution, branch folding and CSS must look values up by local.  A prop in
-/// `constFold`/`narrow` always has a single-identifier local by construction
+/// `const_fold`/`narrow` always has a single-identifier local by construction
 /// (`build_plan` never folds a `None`-local or shadowed prop), so every entry maps
-/// cleanly; an external name with no matching declared local is dropped.  Mirrors
-/// `remapToLocalNames` in analyze.ts.
+/// cleanly; an external name with no matching declared local is dropped.
 pub(crate) fn remap_to_local_names<V: Clone>(map: &HashMap<String, V>, model: &Model) -> HashMap<String, V> {
     if map.is_empty() {
         return map.clone(); // common case: nothing folds
@@ -184,7 +180,7 @@ pub(crate) fn build_plan(
         // single identifier to substitute or drop, so it is never foldable.  The
         // shadow guard tests the LOCAL name (the entity the body references): a
         // name also bound elsewhere is a different entity, so folding it corrupts
-        // that binding.  Monomorphization honors the SAME two predicates (mono.ts).
+                // that binding.  Monomorphization honors the SAME two predicates (mono.rs).
         // Value sets and const_fold/narrow stay keyed by the EXTERNAL name below.
         match &decl.local {
             Some(local) if !is_fold_blocked(model, local) => {}
@@ -255,15 +251,15 @@ pub(crate) struct ChildCall<'a> {
 pub(crate) struct Model<'a> {
     pub(crate) id: String,
     pub(crate) ast: &'a Value,
-    /// The typed template IR (M4), built once from `ast`. The fixpoint's dead-branch
+        /// The typed template IR, built once from `ast`. The fixpoint's dead-branch
     /// scan reads it instead of re-walking `ast` each round. It coexists with `ast` by
     /// design: the IR types only the template STRUCTURE, while the engine's other phases
     /// (shake_body, css, fold) read `ast` as `Value` (see `ir.rs` module docs).
     pub(crate) ir: crate::ir::Root<'a>,
     pub(crate) props_info: Option<PropsInfo<'a>>,
-    /// The inputs this component can observe (docs §PR4) — drives the reverse pass.
+        /// The inputs this component can observe — drives the reverse pass.
     pub(crate) reachable_inputs: ReachableInputs,
-    /// EXTERNAL names of props this component DECLARES but never READS (docs §PR7).
+        /// EXTERNAL names of props this component DECLARES but never READS.
     /// Source-only, computed once here; the transform gates its use on the plan.
     pub(crate) unread_declared: HashSet<String>,
     pub(crate) shadowed: HashSet<String>,
@@ -294,14 +290,14 @@ pub(crate) struct Model<'a> {
     pub(crate) bail_reasons: Vec<String>,
 }
 
-pub(crate) fn build_model_full<'a>(id: &str, ast: &'a Value, edges: &[&Value]) -> Model<'a> {
+pub(crate) fn build_model_full<'a>(id: &str, ast: &'a Value, edges: &[&Edge]) -> Model<'a> {
     let imports = edge_imports(edges);
     let props_info = declared_props_full(ast);
     let reachable_inputs = compute_reachable_inputs(ast, &props_info);
-    // The template binder scan runs over the typed IR (built via Value→IR — only the
-    // template-structure walks use it, see ir.rs). The instance-script half of
-    // `template_bindings_ir` stays a Value walk; embedded template JS is delegated to
-    // the same Value `collect_written`.
+        // The template binder scan runs over the typed IR (built via Value→IR — only the
+        // template-structure walks use it, see ir.rs). The instance-script half of
+        // `template_bindings_ir` stays a Value walk; embedded template JS is delegated to
+        // the same per-node visitor.
     let ir_root = crate::ir::from_value(ast);
     let (shadowed_vec, pinned_vec, written_vec) = template_bindings_ir(ast, &ir_root);
     let shadowed: HashSet<String> = shadowed_vec.into_iter().collect();
@@ -387,30 +383,15 @@ pub(crate) fn build_model_full<'a>(id: &str, ast: &'a Value, edges: &[&Value]) -
 
 pub(crate) type Plans = HashMap<String, ComponentPlan>;
 
-/// Stamp {@link MODULE_ESCAPE_REASON} on every model listed in the input's
-/// `escaped` array (analyze.ts §4.2 `stampModuleEscapes`): components with a
-/// consumer outside the `.svelte` graph.  Ids not in the program are ignored.  The
-/// single injection point of `shake_program_with_mono_value`.
-pub(crate) fn stamp_module_escapes(models: &mut [Model], input: &Value) {
-    let escaped: HashSet<&str> = input
-        .get("escaped")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    if escaped.is_empty() {
-        return;
-    }
-    for m in models.iter_mut() {
-        if escaped.contains(m.id.as_str())
-            && !m.bail_reasons.iter().any(|r| r == MODULE_ESCAPE_REASON)
-        {
-            m.bail_reasons.push(MODULE_ESCAPE_REASON.to_string());
-        }
+/// Add `reason` to the bails of every model in `ids`; an id outside the program is ignored.
+pub(crate) fn stamp_bail(models: &mut [Model], ids: &HashSet<String>, reason: &str) {
+    for m in models.iter_mut().filter(|m| ids.contains(&m.id)) {
+        m.bail_reasons.push(reason.to_string());
     }
 }
 
 /// Stamp the bails that only the shake needs: nothing here makes a prop profile
-/// unknowable to the TS engine's `findNeverPassedProps`. Mirrors analyze.ts `stampShakeOnlyBails`.
+/// unknowable to [`never_passed`].
 ///  - A component whose code edits classes or attributes of its own markup. Folding a
 ///    prop can turn a dynamic attribute into a static one, from which Svelte concludes
 ///    that a selector never matches; the script would have made it match.
@@ -429,11 +410,7 @@ pub(crate) fn stamp_shake_only_bails(models: &mut [Model]) {
             }
         }
     }
-    for m in models.iter_mut() {
-        if rebound.contains(&m.id) {
-            m.bail_reasons.push(REBOUND_TAG_REASON.to_string());
-        }
-    }
+    stamp_bail(models, &rebound, REBOUND_TAG_REASON);
 }
 
 pub(crate) fn stamp_hidden_transitions(models: &mut [Model]) {
@@ -443,11 +420,42 @@ pub(crate) fn stamp_hidden_transitions(models: &mut [Model]) {
     }
 }
 
+/// The props of each component that no call site passes, by component id: neither by name,
+/// nor through a spread, nor as body content. For a linter, so only sure cases:
+///  - a component that bails is left out, since its callers are not all known;
+///  - so is one without call sites, which may get its props from outside the program (the
+///    `data` of a SvelteKit page);
+///  - a call site in a branch the shake removes counts too, since somebody wrote it.
+pub(crate) fn never_passed(models: &[Model]) -> HashMap<String, Vec<String>> {
+    let usage = build_usage(models, &HashMap::new());
+    let mut out = HashMap::new();
+    for model in models.iter().filter(|m| m.bail_reasons.is_empty()) {
+        let (Some(info), Some(sites)) = (&model.props_info, usage.get(model.id.as_str())) else {
+            continue;
+        };
+        if sites.iter().any(|s| s.site.had_spread) {
+            continue;
+        }
+        let passed: HashSet<&String> = sites.iter().flat_map(|s| s.site.explicit.keys()).collect();
+        let props: Vec<String> = info
+            .props
+            .iter()
+            .map(|decl| &decl.name)
+            .filter(|name| !passed.contains(name))
+            .cloned()
+            .collect();
+        if !props.is_empty() {
+            out.insert(model.id.clone(), props);
+        }
+    }
+    out
+}
+
 pub(crate) type Usage<'a> = HashMap<&'a str, Vec<LiveSite<'a>>>;
 
 pub(crate) fn build_usage<'a>(models: &'a [Model], fold_spans: &HashMap<String, FoldSpans>) -> Usage<'a> {
     // Each owner's (child_id, call_site) pairs are independent; compute them per model
-    // (fanned across cores on native), then group. `par_iter().collect()` keeps the
+        // (fanned across cores), then group. `par_iter().collect()` keeps the
     // per-model order, and grouping walks models in order, so each child profile's
     // call-site order is identical to the sequential build (it feeds mono's
     // first-caller keying, so the order must not drift).
@@ -478,13 +486,12 @@ pub(crate) fn build_usage<'a>(models: &'a [Model], fold_spans: &HashMap<String, 
     usage
 }
 
-/// Each owner's fold + narrow env for this round: the PREVIOUS round's `constFold`
+/// Each owner's fold + narrow env for this round: the PREVIOUS round's `const_fold`
 /// and `narrow`, both remapped to LOCAL names (a forwarded expression references
 /// props by their local binding). Computed once per owner per round — no O(n²).
-/// Mirrors the memoized `ownerEnv` in analyze.ts's buildPlans.
 fn owner_envs_for(models: &[Model], prev: &Plans) -> OwnerEnvs {
     // Per-owner and independent; the result is an id-keyed map, so fanning it across
-    // cores (native) is a pure speedup with no order dependence.
+        // cores is a pure speedup with no order dependence.
     let one = |model: &Model| -> Option<(String, OwnerEnv)> {
         // A bailed owner still forwards its own SCRIPT CONSTANTS unchanged — its
         // bail only makes ITS props unobservable, but it keeps rendering its call
@@ -519,7 +526,7 @@ fn owner_envs_for(models: &[Model], prev: &Plans) -> OwnerEnvs {
 /// construction — a folded prop is keyed by its `$props()` LOCAL binding name, a
 /// script const by its top-level declarator name, and a `const`/`let` reusing a
 /// prop's local name is a JS redeclaration error — so the merge is order-independent
-/// (folded props applied last purely to document that). Mirrors `mergeScriptConsts`.
+/// (folded props applied last purely to document that).
 pub(crate) fn merge_script_consts(script_consts: &HashMap<String, Literal>, folded_props: Env) -> Env {
     if script_consts.is_empty() {
         return folded_props;

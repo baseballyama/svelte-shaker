@@ -21,7 +21,7 @@ jobs:
   static:
     name: Static checks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -32,6 +32,8 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
+
+      - uses: ./.github/actions/build-wasm-engine
 
       # Build the engine first so its dist/types exist: the example package
       # type-checks (and resolves) through the built
@@ -67,7 +69,7 @@ jobs:
     name: Test (Node ${{ matrix.node-version }})
     needs: static
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -87,5 +89,11 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - uses: ./.github/actions/build-wasm-engine
+
+      # On the WebAssembly build, which `static` has cached.  `ci-rust.yml` runs the same
+      # tests on the native one.
       - name: Test (engine)
         run: pnpm test
+        env:
+          SHAKER_TEST_ENGINE: wasm

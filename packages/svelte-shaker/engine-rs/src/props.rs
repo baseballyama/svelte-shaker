@@ -30,9 +30,8 @@ pub(crate) fn push_literal_unique(values: &mut Vec<Literal>, v: Literal) {
 // ---- prop declarations with defaults --------------------------------------
 
 pub(crate) struct PropDecl<'a> {
-    /// The EXTERNAL prop name — the destructure KEY (`prop` in `prop: alias`).
-    /// Call sites pass this name, so value sets / dropping key off it.  Mirrors
-    /// `PropDecl.name` in analyze.ts.
+        /// The EXTERNAL prop name — the destructure KEY (`prop` in `prop: alias`).
+        /// Call sites pass this name, so value sets / dropping key off it.
     pub(crate) name: String,
     /// The LOCAL binding name the entry introduces in the body — the destructure
     /// VALUE (`alias` in `prop: alias`, or the bare name for a shorthand `prop`),
@@ -40,7 +39,7 @@ pub(crate) struct PropDecl<'a> {
     /// a single identifier.  Body and template references use THIS name, not
     /// {@link name} (`prop` and its alias `alias` can even be different entities —
     /// e.g. a same-named import), so folding/substitution must look props up by it.
-    /// A `None` local is never foldable.  Mirrors `PropDecl.local` in analyze.ts.
+        /// A `None` local is never foldable.
     pub(crate) local: Option<String>,
     /// The default-value expression node, or `Null` when omitted.
     pub(crate) default: &'a Value,
@@ -59,7 +58,7 @@ pub(crate) struct PropsInfo<'a> {
     pub(crate) declaration: &'a Value,
 }
 
-/// Is this declarator `{ … } = $props()`? Mirrors `isPropsPattern` in model.ts.
+/// Is this declarator `{ … } = $props()`?
 pub(crate) fn is_props_pattern(declarator: &Value) -> bool {
     let init = get(declarator, "init");
     str_eq(get(declarator, "id"), "type", "ObjectPattern")
@@ -68,7 +67,7 @@ pub(crate) fn is_props_pattern(declarator: &Value) -> bool {
         && str_eq(get(init, "callee"), "name", "$props")
 }
 
-/// `findPropsDeclaration` + the prop loop. `None` when the component has no
+/// The `$props()` declaration and its props. `None` when the component has no
 /// `$props()` destructuring.
 pub(crate) fn declared_props_full(ast: &Value) -> Option<PropsInfo<'_>> {
     let body = ast
@@ -100,7 +99,7 @@ pub(crate) fn declared_props_full(ast: &Value) -> Option<PropsInfo<'_>> {
                                 // `AssignmentPattern` (`prop = d` / `prop: alias = d`) binds its
                                 // LEFT and carries the default; anything else (a nested
                                 // Object/Array pattern) binds no single identifier, so `local` is
-                                // `None` and the prop is never foldable.  Mirrors analyze.ts.
+                                                                // `None` and the prop is never foldable.
                                 let value = get(p, "value");
                                 let mut local: Option<String> = None;
                                 let mut default = &NULL;
@@ -136,11 +135,11 @@ pub(crate) fn declared_props_full(ast: &Value) -> Option<PropsInfo<'_>> {
     None
 }
 
-// ---- reachable input set (reverse analysis, docs §PR4) ---------------------
+// ---- reachable input set (reverse analysis) --------------------------------
 
 /// The inputs a component can OBSERVE at runtime.  In runes there is no
 /// `$$props`, so a component reads an input only through its `$props()`
-/// destructure — mirrors `ReachableInputs` in analyze.ts.
+/// destructure.
 pub(crate) enum ReachableInputs {
     /// Any input might be observed (a `...rest`, a non-ObjectPattern binding,
     /// more than one `$props()` call, or `$props()` outside a declarator).
@@ -150,8 +149,8 @@ pub(crate) enum ReachableInputs {
     Names(HashSet<String>),
 }
 
-/// Derive {@link ReachableInputs} from the `$props()` shape (mirrors
-/// `computeReachableInputs`).  `props_info` is the clean-ObjectPattern match from
+/// Derive {@link ReachableInputs} from the `$props()` shape.
+/// `props_info` is the clean-ObjectPattern match from
 /// {@link declared_props_full}; a second call, a non-ObjectPattern binding, or a
 /// rest falls back to `All`.  `$props.id()` (a member call) is not a `$props()`
 /// call, so it does not count.  A component that renders slotted content outside
@@ -177,8 +176,7 @@ pub(crate) fn compute_reachable_inputs(ast: &Value, props_info: &Option<PropsInf
 }
 
 /// True when the component observes slotted content outside `$props()`: a legacy
-/// `<slot>` element, or a read of the `$$slots` identifier. Mirrors
-/// `usesLegacySlotInputs` in model.ts.
+/// `<slot>` element, or a read of the `$$slots` identifier.
 fn uses_legacy_slot_inputs(ast: &Value) -> bool {
     let mut found = false;
     for root in [get(ast, "fragment"), get(ast, "instance")] {
@@ -227,11 +225,11 @@ pub(crate) struct ExplicitProp<'a> {
     pub(crate) value: Option<Literal>, // None when `dynamic`
     pub(crate) dynamic: bool,
     pub(crate) after_last_spread: bool,
-    /// For a `dynamic` write whose value is a single expression (`prop={expr}`, or
-    /// a known-spread key `{...{prop: expr}}`), the raw expression node — kept so
-    /// the fixpoint can fold it against the OWNING component's env (interprocedural
-    /// pass-through, docs §13.1). `None` for a literal write, a `bind:` (never
-    /// folded), or a multi-part value. Mirrors `ExplicitProp.expr` in analyze.ts.
+        /// For a `dynamic` write whose value is a single expression (`prop={expr}`, or
+        /// a known-spread key `{...{prop: expr}}`), the raw expression node — kept so
+        /// the fixpoint can fold it against the OWNING component's env (interprocedural
+        /// pass-through, docs §13.1). `None` for a literal write, a `bind:` (never
+        /// folded), or a multi-part value.
     pub(crate) expr: Option<&'a Value>,
 }
 
@@ -256,7 +254,7 @@ pub(crate) fn dynamic_write(index: i64, last_spread: i64, expr: Option<&Value>) 
 }
 
 /// Read a literal off an attribute `value` (true | node | node[]); `None` => not
-/// statically known. Mirrors `literalAttrValue`.
+/// statically known.
 pub(crate) fn literal_attr_value(value: &Value) -> Option<Literal> {
     if value == &Value::Bool(true) {
         return Some(Literal::Bool(true)); // boolean shorthand
@@ -301,7 +299,8 @@ pub(crate) fn text_data(node: &Value) -> String {
 }
 
 /// Props supplied through a `<Child>…</Child>` body: `children` for any
-/// renderable content + one per named `{#snippet}`. Mirrors `synthesizedBodyProps`.
+/// renderable content + one per named `{#snippet}`. As in Svelte, whitespace and
+/// comments alone do not make `children`.
 pub(crate) fn synthesized_body_props(component: &Value) -> Vec<String> {
     let nodes = get(component, "fragment").get("nodes").and_then(Value::as_array);
     let nodes = match nodes {
@@ -346,8 +345,7 @@ pub(crate) type SpreadEntries<'a> = Vec<(String, Option<Literal>, Option<&'a Val
 /// a nested spread, a computed key, or a getter/setter/method) that may set any
 /// prop. Each value is `Some(lit)` for a literal (so it folds) or `None` for a
 /// non-literal value (key known, value dynamic) — in which case `expr` carries the
-/// value node so the fixpoint can retry it against the owner env. Mirrors
-/// `knownSpreadEntries` in analyze.ts.
+/// value node so the fixpoint can retry it against the owner env.
 pub(crate) fn known_spread_entries(attr: &Value) -> Option<SpreadEntries<'_>> {
     let obj = get(attr, "expression");
     if type_of(obj) != Some("ObjectExpression") {
@@ -373,7 +371,6 @@ pub(crate) fn known_spread_entries(attr: &Value) -> Option<SpreadEntries<'_>> {
             Some("Identifier") => key.get("name").and_then(Value::as_str).map(str::to_string),
             Some("Literal") => match key.get("value") {
                 Some(Value::String(s)) => Some(s.clone()),
-                Some(Value::Number(n)) => Some(n.to_string()),
                 _ => None,
             },
             _ => None,
@@ -389,7 +386,7 @@ pub(crate) fn known_spread_entries(attr: &Value) -> Option<SpreadEntries<'_>> {
 
 /// The single expression node behind a non-literal attribute value
 /// (`prop={expr}`), or `None` when the value is a boolean shorthand, plain text,
-/// or a multi-part concatenation. Mirrors `singleExprValue` in analyze.ts.
+/// or a multi-part concatenation.
 fn single_expr_value(value: &Value) -> Option<&Value> {
     if value == &Value::Bool(true) || value.is_null() {
         return None;
@@ -402,13 +399,13 @@ fn single_expr_value(value: &Value) -> Option<&Value> {
 }
 
 /// Read one `<Child .../>` into a {@link CallSite} (last-write-wins + spread
-/// tracking + synthesized body props). Mirrors `readCallSite`.
+/// tracking + synthesized body props).
 pub(crate) fn read_call_site(component: &Value) -> CallSite<'_> {
     let attrs = arr(component, "attributes");
-    // Only spreads we cannot expand are opaque; a known object literal is expanded
-    // into explicit writes below, so `after_last_spread` is measured against the
-    // last *unknown* spread (mirrors readCallSite). Cache each spread's entries on the
-    // first pass and reuse them below.
+        // Only spreads we cannot expand are opaque; a known object literal is expanded
+        // into explicit writes below, so `after_last_spread` is measured against the
+        // last *unknown* spread, the only kind that can silently override a write. Cache
+        // each spread's entries on the first pass and reuse them below.
     let mut spread_entries: HashMap<usize, Option<SpreadEntries>> = HashMap::new();
     let mut last_spread: i64 = -1;
     for (i, a) in attrs.iter().enumerate() {
@@ -510,7 +507,6 @@ pub(crate) fn literal_default(expr: &Value) -> Option<Literal> {
 /// What the child's binding holds when a site passes `passed`. Destructuring runs the
 /// default for `undefined` — omitted or written out, but not for `null` — so the value is
 /// the default's, or `None` when the default is not a literal (`$bindable(…)`, a call).
-/// Mirrors `receivedValue` in call-site.ts.
 pub(crate) fn received_value(decl: &PropDecl, passed: &Literal) -> Option<Literal> {
     match passed {
         Literal::Undefined => literal_default(decl.default),
@@ -520,7 +516,7 @@ pub(crate) fn received_value(decl: &PropDecl, passed: &Literal) -> Option<Litera
 
 /// Whether `site` still passes `name` after its attribute is removed, or cannot have it
 /// removed at all. A child that then drops `name` from `$props()` would find it in its
-/// `...rest`. Mirrors `keepsPassing` in call-site.ts.
+/// `...rest`.
 pub(crate) fn keeps_passing(live: &LiveSite, name: &str, owner_envs: &OwnerEnvs) -> bool {
     if live.site.had_spread || live.site.spread_names.contains(name) {
         return true;
@@ -541,9 +537,9 @@ pub(crate) fn keeps_passing(live: &LiveSite, name: &str, owner_envs: &OwnerEnvs)
 }
 
 /// The OWNER component's forwardable knowledge, both local-keyed: `fold` collapses
-/// a prop to one literal (constFold), `narrow` holds a prop's known reachable set
+/// a prop to one literal (const_fold), `narrow` holds a prop's known reachable set
 /// (narrow). A forwarded bare owner-prop reference can propagate either — the
-/// single value or the whole set (docs §13.1). Mirrors `OwnerFoldEnv` in analyze.ts.
+/// single value or the whole set (docs §13.1).
 pub(crate) struct OwnerEnv {
     pub(crate) fold: Env,
     pub(crate) narrow: SetEnv,
@@ -584,8 +580,8 @@ pub(crate) fn value_set_for(
                     // contributes that whole set (mirrors css.rs's bare set-var path).
                     // Sound: the owner keeps the narrowed prop genuinely used, so the
                     // residual owner passes each member as-is; the child receives a
-                    // subset. constFold/narrow never share a name, so lookup order is
-                    // immaterial. Otherwise: a `known` fold => a value this site
+                                        // subset. const_fold/narrow never share a name, so lookup order is
+                                        // immaterial. Otherwise: a `known` fold => a value this site
                     // provably passes; anything else stays dynamic.
                     let set = e.expr.and_then(|expr| set_var(expr, narrow));
                     if let Some(vs) = set {
@@ -616,11 +612,9 @@ pub(crate) fn value_set_for(
 mod tests {
     use super::*;
 
-    // `push_literal_unique` must dedupe by JS `Object.is` (SameValue), the same
-    // rule analyze.ts's `add` uses — so the two engines build byte-identical value
-    // sets. The tricky cases are the numeric ones: -0 and +0 are DISTINCT values
-    // that must both survive, while two NaNs are the SAME value and collapse. This
-    // pins the pass-through set dedupe (props.rs `value_set_for`) matches TS.
+        // `push_literal_unique` must dedupe by JS `Object.is` (SameValue). The tricky
+        // cases are the numeric ones: -0 and +0 are DISTINCT values that must both
+        // survive, while two NaNs are the SAME value and collapse.
     #[test]
     fn dedupe_keeps_signed_zero_distinct_and_collapses_nan() {
         let mut values: Vec<Literal> = Vec::new();

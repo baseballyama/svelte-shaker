@@ -5,9 +5,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
 const DIST = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist');
-const MAX_DIST_BYTES = 118_000;
-const MAX_JS_BYTES = 78_500;
-const MAX_JS_GZIP_BYTES = 25_000;
+const MAX_WASM_BYTES = 5_000_000;
+const MAX_JS_BYTES = 34_000;
+const MAX_JS_GZIP_BYTES = 14_000;
 
 /**
  * @param {string} dir
@@ -26,16 +26,18 @@ async function filesUnder(dir) {
 }
 
 const files = (await filesUnder(DIST)).sort();
-const contents = await Promise.all(files.map((file) => readFile(file)));
 const jsFiles = files.filter((file) => extname(file) === '.js');
 const jsContents = await Promise.all(jsFiles.map((file) => readFile(file)));
-const distBytes = contents.reduce((total, content) => total + content.byteLength, 0);
+const wasm = await readFile(join(DIST, 'engine.wasm'));
 const jsBytes = jsContents.reduce((total, content) => total + content.byteLength, 0);
 const jsGzipBytes = gzipSync(Buffer.concat(jsContents), {
   level: 9,
 }).byteLength;
 
-assert.ok(distBytes <= MAX_DIST_BYTES, `dist is ${distBytes} B (limit ${MAX_DIST_BYTES} B)`);
+assert.ok(
+  wasm.byteLength <= MAX_WASM_BYTES,
+  `engine.wasm is ${wasm.byteLength} B (limit ${MAX_WASM_BYTES} B)`,
+);
 assert.ok(jsBytes <= MAX_JS_BYTES, `JS is ${jsBytes} B (limit ${MAX_JS_BYTES} B)`);
 assert.ok(
   jsGzipBytes <= MAX_JS_GZIP_BYTES,
@@ -43,23 +45,9 @@ assert.ok(
 );
 
 const expectedExports = {
-  'index.js': [
-    'DEFAULT_MONO_OPTIONS',
-    'analyze',
-    'buildAnalyzeInput',
-    'svelteShaker',
-    'svelteShakerWithMono',
-  ],
-  'scan.js': [
-    'DEFAULT_DEV_ONLY',
-    'collectSvelteFiles',
-    'compileDevOnly',
-    'compileExclude',
-    'computeEscapedComponents',
-    'excludeNothing',
-    'fsReadFile',
-    'fsResolve',
-  ],
+  'index.js': ['shake'],
+  'browser.js': ['shake'],
+  'lint.js': ['unpassedProps'],
   'vite.js': ['shaker'],
 };
 
@@ -71,4 +59,4 @@ for (const [entry, expected] of Object.entries(expectedExports)) {
 const { shaker } = await import(pathToFileURL(join(DIST, 'vite.js')).href);
 assert.equal(shaker().name, 'vite-plugin-svelte-shaker');
 
-console.log(`dist size: ${distBytes} B; JS: ${jsBytes} B raw / ${jsGzipBytes} B gzip`);
+console.log(`engine.wasm: ${wasm.byteLength} B; JS: ${jsBytes} B raw / ${jsGzipBytes} B gzip`);

@@ -1,21 +1,19 @@
-//! Rust core for svelte-shaker (docs/RUST-MIGRATION.md M4+).
+//! The svelte-shaker engine: analyzes a whole program and slims its components.
 //!
-//! Environment-free by design: it analyzes a Svelte component AST handed in as
-//! JSON (the modern parse shape — produced on the JS side by rsvelte or
-//! svelte/compiler), so it has NO build dependency on the rsvelte compiler crate.
-//! It is linked as an rlib by the `engine-scan-native` napi addon, which owns the
-//! boundary; every slice is pinned against the TS engine by a differential test
-//! (`packages/svelte-shaker/tests/native-full-shake.test.ts`).
+//! Environment-free: it reads component ASTs as JSON in the shape of `svelte/compiler`'s
+//! modern `parse`, and does no IO, parsing or module resolution.  `engine-scan-native` adds
+//! the parser and the boundary to JS.
 
-use serde_json::{json, Value};
 use hashbrown::{HashMap, HashSet};
+use serde::Serialize;
+use serde_json::Value;
 
 mod analyze;
 mod ast;
 mod css;
 mod dead_code;
 mod eval;
-// The engine's internal template IR (docs/ARCHITECTURE.md §6.5).
+// The engine's internal template IR.
 mod ir;
 pub mod link;
 mod mono;
@@ -28,6 +26,8 @@ mod unread;
 
 use crate::analyze::*;
 use crate::ast::*;
+use crate::eval::Literal;
+use crate::link::Edge;
 use crate::mono::*;
 use crate::plan::*;
 use crate::reverse::*;
@@ -35,77 +35,45 @@ use crate::shake::*;
 use crate::transform::MagicEdit;
 use crate::unread::collect_unread;
 
-// The native (napi) engine drives the whole-program shake through the
-// environment-free `shake_program_with_mono_value` core below; it builds the mono
-// options with this re-exported type.
-pub use crate::mono::MonoOptions;
+pub use crate::mono::{MonoOptions, Variant};
 
-/// Build the per-file [`Model`]s and stamp the program-wide bails, shared by the
-/// always-on shake and the mono shake. Groups the resolved edges by owning file,
-/// builds each model (fanned across cores; the per-file build is pure and
-/// order-preserving, so mono variant ids stay stable), then applies the three
-/// whole-program bails: the revert-cascade force-bail (`forceBail`), the escape-union
-/// bail, and the outside-the-graph module-escape bail. `config` carries everything but
-/// the ASTs (`edges`, `forceBail`, and — read by the caller — `entries`).
-fn build_models_with_escapes<'a>(files: &[ShakeFile<'a>], config: &Value) -> (Vec<Model<'a>>, HashMap<String, String>) {
-    // Group resolved edges by their owning file, holding each edge BY REFERENCE (the
-    // edges live in `config` for the whole call) so the whole edge set is not cloned.
-    let mut edges_by_from: HashMap<&str, Vec<&Value>> = HashMap::new();
-    for e in config.get("edges").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
-        if let Some(from) = e.get("from").and_then(Value::as_str) {
-            edges_by_from.entry(from).or_default().push(e);
-        }
-    }
-    // Per-file build is pure and independent; the resulting Vec order is preserved by
-    // par_iter().collect(), so mono variant ids (keyed by first caller in program
-    // order) stay identical whether or not the fan-out reorders the work.
-    let build_one = |f: &ShakeFile<'a>| -> (Model<'a>, String, String) {
-        let empty = Vec::new();
-        let edges = edges_by_from.get(f.id).unwrap_or(&empty);
-        let model = build_model_full(f.id, f.ast, edges);
-        (model, f.id.to_string(), f.code.to_string())
-    };
-    let built: Vec<(Model, String, String)> = {
-        use rayon::prelude::*;
-        files.par_iter().map(build_one).collect()
-    };
-    let mut models: Vec<Model> = Vec::with_capacity(built.len());
-    let mut code_by_id: HashMap<String, String> = HashMap::with_capacity(built.len());
-    for (model, id, code) in built {
-        code_by_id.insert(id, code);
-        models.push(model);
-    }
+/// One component: its id, its AST and its source, all BORROWED. The engine never copies an
+/// AST: a whole program's take most of its memory.
+pub struct ShakeFile<'a> {
+    pub id: &'a str,
+    pub ast: &'a Value,
+    pub code: &'a str,
+}
 
-    // Revert cascade (index.ts `shakeWithRevertCascade`): the JS caller re-invokes
-    // us with the ids of components whose emitted source failed to re-parse, so we
-    // force-bail them here — they then fold nothing AND their owners keep every
-    // call-site attribute, so a reverted child and its parent stay consistent.
-    let force_bail: HashSet<String> = config
-        .get("forceBail")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
-    for m in &mut models {
-        if force_bail.contains(&m.id) && !m.bail_reasons.iter().any(|r| r == REVERT_REASON) {
-            m.bail_reasons.push(REVERT_REASON.to_string());
-        }
-    }
+/// A whole program, as [`link::link_graph`] describes it.
+pub struct ProgramInput<'a> {
+    pub files: &'a [ShakeFile<'a>],
+    pub edges: &'a [Edge],
+    pub escaped: &'a HashSet<String>,
+}
 
-    // Program-wide escape bail (analyze.ts §4.1).
-    let mut escaped = HashSet::new();
-    for m in &models {
-        escaped.extend(m.escaped.iter().cloned());
+/// Build every file's [`Model`] and stamp the bails that make its callers unknowable: those
+/// of the component itself, an escape as a value anywhere in the program, and a consumer
+/// outside it.
+fn build_models<'a>(input: &ProgramInput<'a>) -> Vec<Model<'a>> {
+    use rayon::prelude::*;
+    let mut edges_by_from: HashMap<&str, Vec<&Edge>> = HashMap::new();
+    for edge in input.edges {
+        edges_by_from.entry(&edge.from).or_default().push(edge);
     }
-    for m in &mut models {
-        if escaped.contains(&m.id) && !m.bail_reasons.iter().any(|r| r == ESCAPE_REASON) {
-            m.bail_reasons.push(ESCAPE_REASON.to_string());
-        }
-    }
-    // Consumers outside the `.svelte` graph escape too (analyze.ts §4.2).
-    stamp_module_escapes(&mut models, config);
-    stamp_shake_only_bails(&mut models);
-    stamp_hidden_transitions(&mut models);
-    (models, code_by_id)
+    // `collect` keeps the program's order, by which the specialized copies are numbered.
+    let mut models: Vec<Model> = input
+        .files
+        .par_iter()
+        .map(|f| {
+            let edges = edges_by_from.get(f.id).map_or(&[][..], Vec::as_slice);
+            build_model_full(f.id, f.ast, edges)
+        })
+        .collect();
+    let escaped: HashSet<String> = models.iter().flat_map(|m| m.escaped.iter().cloned()).collect();
+    stamp_bail(&mut models, &escaped, ESCAPE_REASON);
+    stamp_bail(&mut models, input.escaped, MODULE_ESCAPE_REASON);
+    models
 }
 
 /// The transform phases shared by the always-on shake and the mono shake: reverse
@@ -116,10 +84,10 @@ fn build_models_with_escapes<'a>(files: &[ShakeFile<'a>], config: &Value) -> (Ve
 fn run_base_phases(models: &[Model], plans: &Plans, code_by_id: &HashMap<String, String>) -> HashMap<String, MagicEdit> {
     let models_by_id: HashMap<&str, &Model> = models.iter().map(|m| (m.id.as_str(), m)).collect();
 
-    // Phase 0: reverse-removal ops per owner (docs §PR4) — the call-site inputs a
-    // child can never read.  Computed before phase 1 so its regions protect phase 1
-    // from editing inside a span the reverse phase then deletes whole. Per-owner and
-    // independent (reads the shared models/plans, writes an id-keyed map).
+        // Phase 0: reverse-removal ops per owner — the call-site inputs a
+        // child can never read.  Computed before phase 1 so its regions protect phase 1
+        // from editing inside a span the reverse phase then deletes whole. Per-owner and
+        // independent (reads the shared models/plans, writes an id-keyed map).
     let reverse_one = |model: &Model| -> Option<(String, Vec<ReverseOp>)> {
         if plans[&model.id].bail {
             return None; // a bailed owner is left completely untouched
@@ -136,7 +104,7 @@ fn run_base_phases(models: &[Model], plans: &Plans, code_by_id: &HashMap<String,
         models.par_iter().filter_map(reverse_one).collect()
     };
 
-    // Phase 0b: unread declared props (docs §PR7).  Merge its (a) removals into the
+        // Phase 0b: unread declared props.  Merge its (a) removals into the
     // reverse map (they never target the same attribute — declared vs undeclared),
     // and thread its (b) declaration drops into phase 1's `shake_body`.
     let unread = collect_unread(models, &models_by_id, plans);
@@ -180,9 +148,9 @@ fn run_base_phases(models: &[Model], plans: &Plans, code_by_id: &HashMap<String,
     // skipping any call site phase 1 folded away (its attributes went with it).
     for model in models {
         let plan = &plans[&model.id];
-        // Include the owner's `script_const_env` (docs §13.1): a forwarded owner
-        // script constant is side-effect-free, so once the child drops the prop its
-        // attribute is removable. Mirrors runBasePhases's `mergeLocalConstEnv`.
+                // Include the owner's `script_const_env` (docs §13.1): a forwarded owner
+                // script constant is side-effect-free, so once the child drops the prop its
+                // attribute is removable.
         let folded =
             if plan.bail { HashMap::new() } else { remap_to_local_names(&plan.proven_env(), model) };
         let owner_env = merge_script_consts(&model.script_const_env, folded);
@@ -203,52 +171,40 @@ fn run_base_phases(models: &[Model], plans: &Plans, code_by_id: &HashMap<String,
     edits_map
 }
 
-/// One file handed to the shake core: its id, its parsed AST, and its source, all
-/// BORROWED. The engine never copies an AST: a whole program's take most of its memory.
-pub struct ShakeFile<'a> {
-    pub id: &'a str,
-    pub ast: &'a Value,
-    pub code: &'a str,
+pub struct Shaken {
+    /// Every file's source after the shake, by id.
+    pub files: HashMap<String, String>,
+    pub variants: Vec<Variant>,
+    /// The components whose props stay as written, each with the reasons.
+    pub bailed: Vec<(String, Vec<String>)>,
 }
 
-/// Whole-program shake WITH monomorphization — the engine's single entry point.
-/// `files` are the parsed ASTs (borrowed), `config` is
-/// `{ edges, entries?, escaped?, forceBail? }` (everything but the ASTs), and
-/// `own_size(id, source)` is a raw per-module compiled-byte proxy the net-win gate
-/// calls (the native engine passes a napi-free in-process rsvelte closure). No
-/// environment dependency here, so the Shell boundary holds (docs/ARCHITECTURE.md
-/// §5). Returns `{ files: {id: code}, variants: {specifier: code} }`.
-pub fn shake_program_with_mono_value(
-    files: &[ShakeFile],
-    config: &Value,
+/// Slim every component of the program.  A component in `force_bail` is left as written,
+/// which its callers account for. `own_size(id, source)` is the compiled size of a module,
+/// by which the monomorphization judges whether specialized copies pay off; `None` when it
+/// has none.
+pub fn shake_program(
+    input: &ProgramInput,
+    force_bail: &HashSet<String>,
     opts: &MonoOptions,
     own_size: &mut dyn FnMut(&str, &str) -> Option<f64>,
-) -> Value {
-    let (models, code_by_id) = build_models_with_escapes(files, config);
-    let entries: Vec<String> = config
-        .get("entries")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
-
+) -> Shaken {
+    let mut models = build_models(input);
+    stamp_bail(&mut models, force_bail, REVERT_REASON);
+    stamp_shake_only_bails(&mut models);
+    stamp_hidden_transitions(&mut models);
+    let code_by_id: HashMap<String, String> =
+        input.files.iter().map(|f| (f.id.to_string(), f.code.to_string())).collect();
     let plans = run_fixpoint(&models);
 
-    // Monomorphization: compute variants + bindings.  `own_size` is memoized by source string
-    // (matching the TS `sizeCache`) so each distinct residual compiles once.
-    // Memoized by SOURCE (matching the TS `sizeCache`): each distinct residual
-    // compiles once, under the `id` of its first caller (the compiler filename).
+    // Each distinct residual compiles once, under the `id` of its first caller (the
+    // compiler filename).
     let mut size_memo: HashMap<String, Option<f64>> = HashMap::new();
-    let (variants, bindings) = {
-        let mut own_size_fn = |id: &str, src: &str| -> Option<f64> {
-            if let Some(v) = size_memo.get(src) {
-                return *v;
-            }
-            let res = own_size(id, src);
-            size_memo.insert(src.to_string(), res);
-            res
-        };
-        monomorphize(&models, &plans, &code_by_id, &entries, opts, &mut own_size_fn)
+    let mut memoized_size = |id: &str, src: &str| -> Option<f64> {
+        *size_memo.entry(src.to_string()).or_insert_with(|| own_size(id, src))
     };
+    let (variants, bindings) =
+        monomorphize(&models, &plans, &code_by_id, opts, &mut memoized_size);
 
     // Base phases: reverse removals, fold bodies + drop props, strip dropped-prop
     // attributes, then the reverse removals.
@@ -258,31 +214,73 @@ pub fn shake_program_with_mono_value(
     let models_by_id: HashMap<&str, &Model> = models.iter().map(|m| (m.id.as_str(), m)).collect();
     rewrite_bound_call_sites(&models_by_id, &bindings, &code_by_id, &mut edits_map);
 
-    let files: serde_json::Map<String, Value> = models
+    let files = edits_map.into_iter().map(|(id, edits)| (id, edits.render())).collect();
+    let bailed = models
         .iter()
-        .map(|m| (m.id.clone(), Value::String(edits_map.get(&m.id).map(|e| e.render()).unwrap_or_default())))
+        .filter(|m| !m.bail_reasons.is_empty())
+        .map(|m| (m.id.clone(), m.bail_reasons.clone()))
         .collect();
-    let variants_obj: serde_json::Map<String, Value> =
-        variants.into_iter().map(|(spec, code)| (spec, Value::String(code))).collect();
-    json!({ "files": Value::Object(files), "variants": Value::Object(variants_obj) })
+    Shaken { files, variants, bailed }
+}
+
+/// What the engine knows about one component's props, over the whole program.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Explanation {
+    #[serde(skip)]
+    pub id: String,
+    /// Why its props are left as written; empty when they are not.
+    pub bail: Vec<String>,
+    /// Props that always have one value, as `[name, JS source of the value]`.
+    pub constant: Vec<(String, String)>,
+    /// Props that only have a few values, which rules branches out.
+    pub narrowed: Vec<(String, Vec<String>)>,
+    /// Declared props no call site passes.
+    pub never_passed: Vec<String>,
+}
+
+/// Explain what [`shake_program`] does to each file, in the order of `input`.
+pub fn explain_program(input: &ProgramInput) -> Vec<Explanation> {
+    let mut models = build_models(input);
+    let mut never_passed = never_passed(&models);
+    stamp_shake_only_bails(&mut models);
+    stamp_hidden_transitions(&mut models);
+    let plans = run_fixpoint(&models);
+    let sources = |values: &[Literal]| values.iter().map(Literal::to_source).collect();
+    models
+        .iter()
+        .map(|model| {
+            let plan = &plans[&model.id];
+            Explanation {
+                id: model.id.clone(),
+                bail: plan.reasons.clone(),
+                constant: plan.const_fold.iter().map(|(n, v)| (n.clone(), v.to_source())).collect(),
+                narrowed: plan.narrow.iter().map(|(n, v)| (n.clone(), sources(v))).collect(),
+                never_passed: never_passed.remove(&model.id).unwrap_or_default(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn analyze(ast: &Value) -> Value {
-        analyze_edges(ast, "[]")
+        analyze_edges(ast, &[])
     }
 
     /// The per-file [`Model`] the engine really builds, projected to the fields these
     /// unit tests pin: declared props, `...rest`, the shadowed / `{@debug}` / written
     /// fold-blocking names, the `<svelte:options>` bail, the rendered child calls, and
     /// the escaped components.
-    fn analyze_edges(ast: &Value, edges: &str) -> Value {
-        let edges: Value = serde_json::from_str(edges).unwrap();
-        let edge_refs: Vec<&Value> = edges.as_array().map(|a| a.iter().collect()).unwrap();
-        let m = build_model_full("/C.svelte", ast, &edge_refs);
+    fn analyze_edges(ast: &Value, edges: &[(&str, &str)]) -> Value {
+        let edges: Vec<Edge> = edges
+            .iter()
+            .map(|(local, to)| Edge { from: "/C.svelte".into(), local: (*local).into(), to: (*to).into() })
+            .collect();
+        let m = build_model_full("/C.svelte", ast, &edges.iter().collect::<Vec<_>>());
         let props = m.props_info.as_ref().map(|p| &p.props);
         json!({
             "props": props.map(|p| p.iter().map(|d| d.name.clone()).collect::<Vec<_>>()).unwrap_or_default(),
@@ -375,7 +373,7 @@ mod tests {
     fn collects_implicit_reads() {
         // `$store` (script and template), a component tag (bare and dotted), and the
         // `use:` / `transition:` / `animate:` directive names read a binding with no
-        // expression identifier (issue #202). A `$`-name used as a member property,
+        // expression identifier. A `$`-name used as a member property,
         // a `class:` directive (whose shorthand has a real identifier) and an
         // `on:` event name do not.
         let ast = json!({
@@ -449,7 +447,7 @@ mod tests {
                         { "type": "ExpressionTag", "expression": { "type": "Identifier", "name": "Child", "start": 90, "end": 95 } } ] } ] }
             ] }
         });
-        let edges = r#"[{"local":"Child","to":"/Child.svelte","kind":"default-svelte"}]"#;
+        let edges = &[("Child", "/Child.svelte")];
         let out = analyze_edges(&ast, edges);
         assert_eq!(out["childCalls"], json!([{ "childId": "/Child.svelte", "start": 50, "end": 59 }]));
         assert_eq!(out["escaped"], json!(["/Child.svelte"]));
@@ -463,7 +461,7 @@ mod tests {
                 { "type": "Component", "name": "Lib", "start": 0, "end": 6, "attributes": [], "fragment": { "nodes": [] } }
             ] }
         });
-        let edges = r#"[{"local":"Lib","to":"/Lib.svelte","kind":"barrel"}]"#;
+        let edges = &[("Lib", "/Lib.svelte")];
         // A barrel-imported `<Lib/>` is attributed as a normal child call now (so
         // its value set is complete and it can fold), not bailed as unobservable.
         assert_eq!(
@@ -474,7 +472,7 @@ mod tests {
 
     #[test]
     fn namespace_member_render_is_attributed_as_a_call() {
-        // `<ns.Lib/>` carries a dotted `name`; the Shell emits a `namespace` edge
+        // `<ns.Lib/>` carries a dotted `name`; the linker emits a `namespace` edge
         // whose `local` is that exact tag, so the engine attributes it by lookup.
         let ast = json!({
             "type": "Root", "instance": Value::Null,
@@ -482,7 +480,7 @@ mod tests {
                 { "type": "Component", "name": "ns.Lib", "start": 0, "end": 9, "attributes": [], "fragment": { "nodes": [] } }
             ] }
         });
-        let edges = r#"[{"local":"ns.Lib","to":"/Lib.svelte","kind":"namespace"}]"#;
+        let edges = &[("ns.Lib", "/Lib.svelte")];
         assert_eq!(
             analyze_edges(&ast, edges)["childCalls"],
             json!([{ "childId": "/Lib.svelte", "start": 0, "end": 9 }])

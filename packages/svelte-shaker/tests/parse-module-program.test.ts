@@ -1,30 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { parseModuleProgram, walk, type AnyNode } from '../src/parse';
+import { extractJsFacts, jsSources } from '../src/facts';
+import { parseModuleProgram, type AnyNode } from '../src/parse';
 
 // ----------------------------------------------------------------------
-// `parseModuleProgram` is the single parse both non-`.svelte` module readers
-// share — the escape scan (`moduleImportSpecifiers`) and barrel-following
-// (`parseModuleBody`).  It neutralizes any `</script>` in the text so a valid
+// `parseModuleProgram` reads the JS modules `shake` is given.  It neutralizes any `</script>` in the text so a valid
 // module that merely mentions it still parses (issue #146).  These tests pin the
 // two edges of that neutralization: a specifier that ITSELF carried `</script`
 // must degrade loudly (return `null`), and the deliberately case-insensitive
 // neutralization must not break a module that mentions `</SCRIPT>`.
 // ----------------------------------------------------------------------
 
-/** Every static import/export/dynamic-`import()` source literal in `program`. */
-function specifiers(program: AnyNode): string[] {
-  const out: string[] = [];
-  const push = (source: AnyNode | undefined): void => {
-    if (source?.type === 'Literal' && typeof source.value === 'string') out.push(source.value);
-  };
-  walk<null>(program, null, {
-    ImportDeclaration: (n, { next }) => (push(n.source), next()),
-    ExportNamedDeclaration: (n, { next }) => (push(n.source), next()),
-    ExportAllDeclaration: (n, { next }) => (push(n.source), next()),
-    ImportExpression: (n, { next }) => (push(n.source), next()),
-  });
-  return out;
-}
+const specifiers = (program: AnyNode): string[] => jsSources(extractJsFacts(program));
 
 describe('parseModuleProgram — `</script>` in module text (issue #146)', () => {
   it('parses a module that mentions `</script>` in a comment, string, and regex', () => {
@@ -49,8 +35,7 @@ describe('parseModuleProgram — a specifier that itself contains `</script` deg
   // The neutralization rewrites `</script` in the RAW text, which would silently
   // corrupt a specifier that contains it (`'./a</script>b.svelte'` -> a path that
   // no longer resolves).  Rather than resolve a rewritten lie, the whole module is
-  // failed (null) — the same loud degrade a parse error gives, so the escape scan
-  // reports it `unscannable` and barrel-following leaves it unfollowed.
+  // failed (null) — the same loud degrade a parse error gives.
   it('fails a static `import` whose specifier carries `</script`', () => {
     expect(parseModuleProgram(`import x from './a</script>b.svelte';\n`, 'm.ts')).toBeNull();
   });

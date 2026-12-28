@@ -3,10 +3,12 @@ import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { unpassedProps } from 'svelte-shaker/lint';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const APP = join(dirname(fileURLToPath(import.meta.url)), '..', 'kit');
 const BUILD = join(APP, 'build');
+const GRAPH = join(APP, '../node_modules/.vite/svelte-shaker/graph.json');
 const BUILD_TIMEOUT_MS = 60_000;
 
 function shipped(extension: string): string {
@@ -50,5 +52,18 @@ describe('a SvelteKit app', () => {
     const inPages = globals(shipped('.html'));
     expect(inPages).toHaveLength(1);
     expect(globals(shipped('.js'))).toEqual(inPages);
+  });
+
+  it('tells the linter which props are never passed, after a capture as after the build', () => {
+    const lint = (): string[] | null => {
+      const file = join(APP, 'src/lib/Badge.svelte');
+      return unpassedProps(file, readFileSync(file, 'utf-8'));
+    };
+    expect(lint()).toEqual(['loud']);
+    rmSync(GRAPH);
+    expect(lint()).toBeNull();
+    const cli = fileURLToPath(new URL('../../svelte-shaker/dist/cli.js', import.meta.url));
+    execFileSync(process.execPath, [cli, 'capture'], { cwd: APP });
+    expect(lint()).toEqual(['loud']);
   });
 });

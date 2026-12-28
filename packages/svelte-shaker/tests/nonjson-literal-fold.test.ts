@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { svelteShaker } from '../src/index';
-import { tryLoadRsvelteParser } from '../src/rsvelte-parse';
+import { svelteShaker } from './engine';
 import { assertCompiles, cleanTmp, renderGraphHtml } from './diff';
 import { memGraph } from './mem-graph';
 
@@ -19,8 +18,6 @@ afterAll(() => cleanTmp());
 // (`evaluate`), and every value inside it has a faithful source form
 // (`literalSource`).
 // ----------------------------------------------------------------------
-
-const rsvelte = tryLoadRsvelteParser();
 
 /** Shake from `/App.svelte` and return the residual for every file. */
 async function shake(files: Record<string, string>): Promise<Record<string, string>> {
@@ -56,16 +53,6 @@ describe('values `JSON.stringify` cannot faithfully represent', () => {
     const shaken = await shakeAndCompare(files);
     // Unprovable, so the prop stays: a missed optimization, never a wrong value.
     expect(shaken['/Child.svelte']).toContain('$props()');
-    expect(shaken['/Child.svelte']).toContain('{bigintVal}');
-  });
-
-  it.skipIf(!rsvelte)('the BigInt repro also survives the rsvelte parser', async () => {
-    const files = {
-      '/App.svelte': `<script>\n  import Child from './Child.svelte';\n  const bigintVal = 9007199254740993n;\n</script>\n<Child {bigintVal} />`,
-      '/Child.svelte': `<script>\n  let { bigintVal } = $props();\n</script>\n<p>{bigintVal}</p>`,
-    };
-    const { resolve, readFile } = memGraph(files);
-    const shaken = await svelteShaker('/App.svelte', resolve, readFile, rsvelte!);
     expect(shaken['/Child.svelte']).toContain('{bigintVal}');
   });
 
@@ -128,19 +115,14 @@ describe('values `JSON.stringify` cannot faithfully represent', () => {
     expect(shaken['/App.svelte']).toContain('n={-0}');
   });
 
-  it('folds a numeric literal that overflows to Infinity, and never to `null`', async () => {
-    // `1e999` IS `Infinity`, so under the default parser it folds — to the
-    // faithful `(1/0)`, not the `null` that `JSON.stringify(Infinity)` yields.
-    // (Under rsvelte the AST crosses a JSON boundary and the literal arrives as
-    // `value: null`, where it must stay UNFOLDED instead — covered at the
-    // `evaluate` level in eval.test.ts.)
+  it('leaves a numeric literal that overflows to Infinity as written', async () => {
+    // The engine reads the AST as JSON, which has no `Infinity`, so it cannot read a component
+    // with such a literal at all.  Its call sites then count as unknown.
     const files = {
       '/App.svelte': `<script>\n  import Child from './Child.svelte';\n</script>\n<Child n={1e999} />`,
-      '/Child.svelte': `<script>\n  let { n } = $props();\n</script>\n<p>{n}</p>`,
+      '/Child.svelte': `<script>\n  let { n = 1 } = $props();\n</script>\n<p>{n}</p>`,
     };
-    const shaken = await shakeAndCompare(files);
-    expect(shaken['/Child.svelte']).toContain('(1/0)');
-    expect(shaken['/Child.svelte']).not.toContain('null');
+    expect(await shakeAndCompare(files)).toEqual(files);
   });
 
   it('still folds a genuine `null`', async () => {
@@ -154,7 +136,7 @@ describe('values `JSON.stringify` cannot faithfully represent', () => {
 });
 
 describe('the same values, reached through a prop DEFAULT instead of an explicit call-site value', () => {
-  // `literalDefault` (analyze.ts) reads `= <default>` the same way `evaluate`
+  // The default reads `= <default>` the same way `evaluate`
   // reads a passed value, and must reject the same non-`Literal` values — a
   // call site that simply omits the prop falls back to the default, so an
   // unguarded default is just as reachable as an unguarded explicit value.
@@ -180,16 +162,11 @@ describe('the same values, reached through a prop DEFAULT instead of an explicit
     expect(shaken['/Child.svelte']).not.toContain('{}');
   });
 
-  it.skipIf(!rsvelte)(
-    'an Infinity default surviving via `1e999` is not folded to `null` under the rsvelte parser',
-    async () => {
-      const files = {
-        '/App.svelte': `<script>\n  import Child from './Child.svelte';\n</script>\n<Child />`,
-        '/Child.svelte': `<script>\n  let { n = 1e999 } = $props();\n</script>\n<p>{n}</p>`,
-      };
-      const { resolve, readFile } = memGraph(files);
-      const shaken = await svelteShaker('/App.svelte', resolve, readFile, rsvelte!);
-      expect(shaken['/Child.svelte']).toContain('{n}');
-    },
-  );
+  it('an Infinity default is left as written', async () => {
+    const files = {
+      '/App.svelte': `<script>\n  import Child from './Child.svelte';\n</script>\n<Child />`,
+      '/Child.svelte': `<script>\n  let { n = 1e999 } = $props();\n</script>\n<p>{n}</p>`,
+    };
+    expect(await shakeAndCompare(files)).toEqual(files);
+  });
 });

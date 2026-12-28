@@ -12,7 +12,8 @@ use serde_json::{Map, Number, Value};
 pub(crate) const MAX_AST_DEPTH: usize = 1_000;
 
 /// The AST of `code` in the shape and with the UTF-16 offsets of `svelte/compiler`'s modern
-/// `parse`, or `None` when rsvelte rejects the source or the AST nests too deeply.
+/// `parse`, or `None` when rsvelte rejects the source, the AST nests too deeply, or it holds a
+/// number JSON cannot (`1e999`).
 pub fn parse_to_value(code: &str) -> Option<Value> {
     let json = rsvelte_svelte_compile::parse(code, false).ok()?.json();
     if depth(&json) > MAX_AST_DEPTH {
@@ -21,7 +22,7 @@ pub fn parse_to_value(code: &str) -> Option<Value> {
     let mut deserializer = serde_json::Deserializer::from_str(&json);
     // serde_json stops at 128 levels, which a chain of string concatenations can reach.
     deserializer.disable_recursion_limit();
-    Some(WithoutLocations.deserialize(&mut deserializer).expect("rsvelte prints valid JSON"))
+    WithoutLocations.deserialize(&mut deserializer).ok()
 }
 
 /// The fields that repeat a node's offsets as lines and columns. The engine edits by
@@ -160,6 +161,11 @@ mod tests {
         assert!(json.contains("\"loc\":{") && json.contains("\"name_loc\":{"));
         strip(&mut expected);
         assert_eq!(parse_to_value(code), Some(expected));
+    }
+
+    #[test]
+    fn an_infinite_literal_is_rejected() {
+        assert_eq!(parse_to_value("{1e999}"), None);
     }
 
     #[test]

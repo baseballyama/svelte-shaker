@@ -1,14 +1,16 @@
-//! Per-call-site monomorphization (mono.ts + the transform.ts call-site
-//! rewrite): specialize a child into per-site variants when the measured net-win
-//! gate proves it strictly shrinks the reachable module bytes.
+//! Per-call-site monomorphization: specialize a child into per-site variants when the
+//! measured net-win gate proves it strictly shrinks the reachable module bytes.
 //!
-//! The graph/gate logic is native and reuses the always-on-folds substrate
-//! (`shake_body`, `compute_fold_spans_ir`, `read_call_site`, `fold_spans_for_plans`),
-//! so the ONLY thing crossing back to JS is the per-module size proxy `ownSize`
-//! (svelte compile), passed as a callback.  Using the SAME compiler the TS engine
-//! uses makes every decision byte-identical; validated by the differential
-//! `native-full-shake` test (Rust files+variants == TS svelteShakerWithMono).
+//! Value-set narrowing already removes every arm that is dead app-wide, so copies only
+//! pay off when they leave a whole MODULE unreferenced, as with correlated conditions
+//! (`a === 1 && b === 1` where no site passes both).  Otherwise they duplicate code.
+//!
+//! It reuses the always-on-folds substrate (`shake_body`, `compute_fold_spans_ir`,
+//! `read_call_site`, `fold_spans_for_plans`), so a variant is produced by the same
+//! machinery as the base shake.  The per-module size proxy `own_size` (the compiled
+//! size) is passed in as a callback, which keeps the compiler out of this crate.
 
+use serde::Deserialize;
 use serde_json::Value;
 use hashbrown::{HashMap, HashSet};
 
@@ -23,24 +25,24 @@ use crate::props::{received_value, PropDecl};
 use crate::shake::{remove_attr_with_space, shake_body};
 use crate::transform::MagicEdit;
 
-// `pub` (not `pub(crate)`) so the native engine-scan-native crate can build the
-// options for the environment-free `shake_program_with_mono_value` core.
+/// Tuning of the monomorphization (`MonomorphizeOptions` in `src/options.ts`).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MonoOptions {
     pub enabled: bool,
     pub max_variants: usize,
     pub min_savings: f64,
 }
 
-impl MonoOptions {
-    /// Read `{ enabled, maxVariants, minSavings }` (the JS `MonomorphizeOptions`
-    /// shape), defaulting each field exactly as the TS engine does.
-    pub fn from_value(options: &Value) -> Self {
-        MonoOptions {
-            enabled: options.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-            max_variants: options.get("maxVariants").and_then(Value::as_u64).unwrap_or(8) as usize,
-            min_savings: options.get("minSavings").and_then(Value::as_f64).unwrap_or(0.0),
-        }
-    }
+/// A specialized copy of a component.
+pub struct Variant {
+    /// The id of the component it was made from.
+    pub component: String,
+    /// Tells the copies of one component apart.
+    pub n: usize,
+    /// What the rewritten call sites import it by.
+    pub specifier: String,
+    pub code: String,
 }
 
 /// One live `<Child/>` site that folds extra literals (a specialization candidate).
@@ -61,22 +63,21 @@ pub(crate) struct MonoBinding<'a> {
     pub(crate) shape: Vec<(String, Literal)>,
 }
 
-/// `<childId>?shaker_variant=<n>` — the request a rewritten call site imports a
-/// variant from (mirrors vite.ts `variantSpecifier`, the `::v` form flattened).
+/// `<childId>?shaker_variant=<n>` — the specifier a rewritten call site imports a
+/// variant by.
 pub(crate) fn variant_specifier(child_id: &str, n: usize) -> String {
     format!("{}?shaker_variant={}", child_id, n)
 }
 
 /// `<childId>::v<n>` — the variant's stable id, used ONLY as the `filename` the
-/// net-win gate sizes it under (mirrors mono.ts `Variant.id`).  The Svelte
-/// compiler derives the component function name from the filename, so the gate
-/// must size each variant under this exact id to match the TS engine byte-for-byte.
+/// net-win gate sizes it under.  The Svelte compiler derives the component function
+/// name from the filename, so the id affects the measured size.
 pub(crate) fn variant_id(child_id: &str, n: usize) -> String {
     format!("{}::v{}", child_id, n)
 }
 
 /// (env, set_env) for a child's constant-fold constants PLUS a call site's extra literals;
-/// a prop frozen by `extra`/constFold is a constant, so it leaves the narrow set.
+/// a prop frozen by `extra`/const_fold is a constant, so it leaves the narrow set.
 ///
 /// A child with `...rest` keeps its frozen props declared, as one-value sets: without
 /// them, what a spread at the site still passes would land in `rest`.
@@ -99,14 +100,14 @@ fn has_rest(child: &Model) -> bool {
 }
 
 /// The residual source for a child under an augmented fold environment — the SAME
-/// always-on-folds pipeline (`shake_body`) the whole-program transform uses.  Mirrors
-/// `renderResidual`; `extra = []` yields the base residual.
+/// always-on-folds pipeline (`shake_body`) the whole-program transform uses.
+/// `extra = []` yields the base residual.
 pub(crate) fn render_residual(child: &Model, plan: &ComponentPlan, code: &str, extra: &[(String, Literal)]) -> String {
     let (env, set_env) = env_with_extra(child, plan, extra);
     let mut edits = MagicEdit::new(code);
     let mut dead = Vec::new();
-    // Mono specializes ONE call site; the unread-declared drop (docs §PR7) is a
-    // whole-program decision applied only by the base transform, so no extra drops.
+        // Mono specializes ONE call site; the unread-declared drop is a
+        // whole-program decision applied only by the base transform, so no extra drops.
     shake_body(child, &env, &set_env, &mut edits, &mut dead, &[], &HashSet::new());
     edits.render()
 }
@@ -145,11 +146,9 @@ fn shape_key(shape: &[(String, Literal)]) -> String {
     key
 }
 
-/// The live child component ids a residual renders, WITHOUT re-parsing it: a
-/// `<Child/>` survives iff its node is not inside a dead `{#if}` span for this
-/// fold environment.  Equivalent to mono.ts `liveChildIds(residual)` (the
-/// residual is the base with dead-span regions removed), but needs no parser —
-/// which the engine does not have in Rust.
+/// The live child component ids a residual renders, WITHOUT re-parsing it (this crate
+/// has no parser): a `<Child/>` survives iff its node is not inside a dead `{#if}` span
+/// for this fold environment, since the residual is the base with those regions removed.
 pub(crate) fn live_children_for_env(model: &Model, env: &Env, set_env: &SetEnv) -> Vec<String> {
     let local_env = remap_to_local_names(env, model);
     let local_set = remap_to_local_names(set_env, model);
@@ -169,8 +168,7 @@ pub(crate) fn live_children_for_env(model: &Model, env: &Env, set_env: &SetEnv) 
 /// reads. The base transform removes such an attribute after the body pass, but a
 /// variant is rendered by the body pass alone, so it would keep passing the prop;
 /// a child with `...rest` then receives (and may render) it. Such an owner is never
-/// specialized. Deliberately coarse: it only ever declines. Mirrors mono.ts
-/// `passesDroppedProp`.
+/// specialized. Deliberately coarse: it only ever declines.
 fn passes_dropped_prop(owner: &Model, models_by_id: &HashMap<&str, &Model>, plans: &Plans) -> bool {
     owner.child_calls.iter().any(|call| {
         let (child, plan) = match (models_by_id.get(call.child_id.as_str()), plans.get(&call.child_id)) {
@@ -188,8 +186,7 @@ fn passes_dropped_prop(owner: &Model, models_by_id: &HashMap<&str, &Model>, plan
 
 /// The instance script's import that binds `tag`, whose place a specialized copy takes so
 /// that modules and stylesheets keep their order. A member tag (`<ns.Child/>`) has none:
-/// its namespace import brings in every other member too. Mirrors mono-rewrite.ts
-/// `importOf`.
+/// its namespace import brings in every other member too.
 fn import_of<'a>(owner: &'a Model, tag: &str) -> Option<&'a Value> {
     arr(get(get(&owner.ast, "instance"), "content"), "body").iter().find(|stmt| {
         type_of(stmt) == Some("ImportDeclaration")
@@ -200,7 +197,6 @@ fn import_of<'a>(owner: &'a Model, tag: &str) -> Option<&'a Value> {
 /// Whether the child's `<script module>` runs code or holds state of its own. A module
 /// runs once however often the component renders; every specialized copy would run it
 /// again and keep a state apart. Imports, re-exports and types are safe to repeat.
-/// Mirrors mono.ts `hasModuleCode`.
 fn has_module_code(child: &Model) -> bool {
     arr(get(get(&child.ast, "module"), "content"), "body").iter().any(|stmt| match type_of(stmt) {
         Some("ImportDeclaration" | "ExportAllDeclaration") => false,
@@ -220,8 +216,7 @@ fn is_type_only_statement(stmt: &Value) -> bool {
 /// `<name/>`, `use:name`, …). The plan proved every such read sits in a branch it
 /// deletes, but a variant re-emits a chain inside an arm it collapses verbatim
 /// (only substituted), so the read can survive while the prop is still dropped
-/// from `$props()`. Such a child is never specialized. Mirrors mono.ts
-/// `foldsImplicitRead`.
+/// from `$props()`. Such a child is never specialized.
 fn folds_implicit_read(child: &Model, plan: &ComponentPlan) -> bool {
     let props = match &child.props_info {
         Some(pi) => &pi.props,
@@ -236,7 +231,7 @@ fn folds_implicit_read(child: &Model, plan: &ComponentPlan) -> bool {
 
 /// The extra props a call site freezes to a literal (declared, not already an
 /// app-wide constant, not shadowed/`{@debug}`/nested, literal & no spread can
-/// override).  Mirrors `specializableShape`.
+/// override).
 pub(crate) fn specializable_shape(
     site: &crate::props::CallSite,
     child: &Model,
@@ -265,10 +260,10 @@ pub(crate) fn specializable_shape(
         if is_fold_blocked(child, local) {
             continue;
         }
-        // An implicitly read prop (`$name`, `<name/>`, `use:name`, …) admits no
-        // substituted literal. Constant fold keeps one only when its own fold
-        // deletes every such read; a variant does not re-check that, so it never
-        // freezes one. Mirrors mono.ts `specializableShape`.
+                // An implicitly read prop (`$name`, `<name/>`, `use:name`, …) admits no
+                // substituted literal. Constant fold keeps one only when its own fold
+                // deletes every such read; a variant does not re-check that, so it never
+                // freezes one.
         if child.implicit_reads.contains_key(local) {
             continue;
         }
@@ -420,17 +415,18 @@ pub(crate) fn net_win(
     spec_side + shared < (base_side + shared) * (1.0 - min_savings)
 }
 
-/// Compute the monomorphization variants + call-site bindings.  Mirrors `monomorphize` in
-/// mono.ts; pure over models/plans except the JS `own_size` callback.
+/// Compute the monomorphization variants + call-site bindings; pure over models/plans
+/// except the `own_size` callback.  A child is specialized only when every live site of
+/// it folds to a non-base residual (so the base module becomes unreferenced) and the
+/// net-win gate passes.  Variants are deduplicated by residual source.
 pub(crate) fn monomorphize<'a>(
     models: &[Model<'a>],
     plans: &Plans,
     code_by_id: &HashMap<String, String>,
-    entries: &[String],
     opts: &MonoOptions,
     own_size: &mut dyn FnMut(&str, &str) -> Option<f64>,
-) -> (Vec<(String, String)>, Vec<MonoBinding<'a>>) {
-    let mut variants: Vec<(String, String)> = Vec::new();
+) -> (Vec<Variant>, Vec<MonoBinding<'a>>) {
+    let mut variants: Vec<Variant> = Vec::new();
     let mut bindings: Vec<MonoBinding> = Vec::new();
     if !opts.enabled {
         return (variants, bindings);
@@ -533,18 +529,15 @@ pub(crate) fn monomorphize<'a>(
         }
     }
 
-    // Reachability roots = entries not rendered by anyone (true import roots).
+    // Reachability roots: the components nobody renders.
     let mut incoming: HashSet<&String> = HashSet::new();
     for ids in base_children_of.values() {
         for c in ids {
             incoming.insert(c);
         }
     }
-    let roots: Vec<String> = entries
-        .iter()
-        .filter(|e| models_by_id.contains_key(e.as_str()) && !incoming.contains(e))
-        .cloned()
-        .collect();
+    let roots: Vec<String> =
+        models.iter().map(|m| &m.id).filter(|id| !incoming.contains(id)).cloned().collect();
 
     let candidate_children: HashSet<String> =
         child_order.iter().filter(|c| !ineligible.contains(*c)).cloned().collect();
@@ -560,9 +553,9 @@ pub(crate) fn monomorphize<'a>(
         if sites.iter().any(|s| &s.owner != child_id && candidate_children.contains(&s.owner)) {
             continue;
         }
-        // Dedup residuals into the variant set, capped by maxVariants.  Each variant
-        // is keyed for the net-win gate by its id (`<childId>::v<n>`, the sizing
-        // filename) and emitted to the Shell by its specifier (`?shaker_variant=n`).
+        // Dedup residuals into the variant set, capped by `max_variants`.  Each variant
+                // is keyed for the net-win gate by its id (`<childId>::v<n>`, the sizing
+                // filename) and emitted to the caller by its specifier (`?shaker_variant=n`).
         let mut residual_to_n: HashMap<String, usize> = HashMap::new();
         let mut nw_variants: Vec<(String, String)> = Vec::new(); // (variant id, code)
         let mut nw_children: HashMap<String, Vec<String>> = HashMap::new();
@@ -597,9 +590,14 @@ pub(crate) fn monomorphize<'a>(
         ) {
             continue;
         }
-        // Emit variants (keyed by specifier) + bind every live site.
+        // Emit variants + bind every live site.
         for (n, (_vid, code)) in nw_variants.iter().enumerate() {
-            variants.push((variant_specifier(child_id, n), code.clone()));
+            variants.push(Variant {
+                component: child_id.clone(),
+                n,
+                specifier: variant_specifier(child_id, n),
+                code: code.clone(),
+            });
         }
         for site in sites {
             let n = residual_to_n[&site.code];
@@ -618,7 +616,7 @@ pub(crate) fn monomorphize<'a>(
 
 /// Rewrite each bound `<Child …>` site to import (right after the import of the component
 /// it replaces) and render a specialized variant,
-/// stripping the frozen-prop attributes.  Mirrors `rewriteBoundCallSites`.
+/// stripping the frozen-prop attributes.
 pub(crate) fn rewrite_bound_call_sites(
     models_by_id: &HashMap<&str, &Model>,
     bindings: &[MonoBinding],
@@ -689,7 +687,7 @@ pub(crate) fn rfind_u16(haystack: &[u16], needle: &[u16], from: usize) -> Option
 }
 
 /// Rewrite one `<Child …>` open (and matching close) tag name to `local` and strip
-/// the frozen-prop attributes.  Mirrors `rewriteOneSite`; offsets are UTF-16 units.
+/// the frozen-prop attributes.  Offsets are UTF-16 units.
 pub(crate) fn rewrite_one_site(
     code: &str,
     node: &CallSiteNode,

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { EXPECTED_ENGINE_API_VERSION } from '../src/native-engine';
+import { EXPECTED_ENGINE_API_VERSION } from '../src/node-engine';
 
 /**
  * The native addon is versioned and published by hand (it is not a workspace package,
