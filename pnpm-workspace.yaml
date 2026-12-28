@@ -10,10 +10,7 @@ allowBuilds:
 # gate. Allow these exact pinned versions through (they are ours); remove each once
 # it ages out.
 minimumReleaseAgeExclude:
-  - 'svelte-shaker-engine-scan-native@0.2.0'
-  - 'svelte-shaker-engine-scan-native@0.3.0'
-  - 'svelte-shaker-engine-scan-native@0.4.0'
-  - 'svelte-shaker-engine-scan-native@0.5.0'
+  - 'svelte-shaker-engine-scan-native@0.6.0'
   - '@rsvelte/cli@0.12.0'
   - '@rsvelte/cli-darwin-arm64@0.12.0'
   - '@rsvelte/cli-darwin-x64@0.12.0'
