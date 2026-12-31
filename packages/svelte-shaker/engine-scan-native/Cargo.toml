@@ -19,7 +19,7 @@ hashbrown = { version = "0.17.1", features = ["rayon"] }
 # rsvelte is public, so cargo fetches it with no credentials. For local dev against a
 # side-by-side checkout, override with a `[patch]` in a local `.cargo/config.toml`
 # (uncommitted) pointing `rsvelte_svelte_compile` at the path.
-rsvelte_svelte_compile = { git = "https://github.com/baseballyama/rsvelte", rev = "741917888318756c423a7439e4f934da4d1c2539" }
+rsvelte_svelte_compile = { git = "https://github.com/baseballyama/rsvelte", rev = "1702cefd068895537d7f6bfa2bc14baabe2e2991" }
 
 # The analysis and transform core (rlib).
 svelte-shaker-engine = { path = "../engine-rs" }
