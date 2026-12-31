@@ -403,7 +403,7 @@ dependencies = [
  "icu_provider",
  "icu_segmenter_data",
  "potential_utf",
- "smallvec",
+ "smallvec 1.16.4",
  "utf8_iter",
  "zerotrie",
  "zerovec",
@@ -633,8 +633,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_allocator"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "allocator-api2",
  "hashbrown",
@@ -646,8 +646,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ast"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "bitflags",
  "oxc_allocator",
@@ -663,8 +663,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ast_macros"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "phf",
  "proc-macro2",
@@ -674,8 +674,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ast_visit"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -685,8 +685,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_codegen"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "bitflags",
  "cow-utils",
@@ -701,14 +701,14 @@ dependencies = [
  "oxc_str",
  "oxc_syntax",
  "rustc-hash",
- "smallvec",
+ "smallvec 2.0.0",
  "zmij_ecma",
 ]
 
 [[package]]
 name = "oxc_compat"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "cow-utils",
  "oxc-browserslist",
@@ -719,13 +719,13 @@ dependencies = [
 
 [[package]]
 name = "oxc_data_structures"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 
 [[package]]
 name = "oxc_diagnostics"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "bytecount",
  "cow-utils",
@@ -733,7 +733,7 @@ dependencies = [
  "memchr",
  "oxc_span",
  "percent-encoding",
- "smallvec",
+ "smallvec 2.0.0",
  "textwrap",
  "unicode-segmentation",
  "unicode-width",
@@ -741,8 +741,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ecmascript"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "itoa",
  "memchr",
@@ -759,8 +759,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_estree"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "itoa",
  "oxc_data_structures",
@@ -779,8 +779,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_parser"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "bitflags",
  "cow-utils",
@@ -804,8 +804,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_regular_expression"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "bitflags",
  "oxc_allocator",
@@ -821,8 +821,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_semantic"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "itertools",
  "memchr",
@@ -839,7 +839,7 @@ dependencies = [
  "oxc_syntax",
  "rustc-hash",
  "self_cell",
- "smallvec",
+ "smallvec 2.0.0",
 ]
 
 [[package]]
@@ -857,8 +857,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_span"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "oxc_allocator",
  "oxc_ast_macros",
@@ -868,8 +868,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_str"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "compact_str",
  "hashbrown",
@@ -882,11 +882,12 @@ dependencies = [
 
 [[package]]
 name = "oxc_syntax"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "bitflags",
  "cow-utils",
+ "memchr",
  "nonmax",
  "oxc_allocator",
  "oxc_ast_macros",
@@ -902,8 +903,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_transformer"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "base64",
  "compact_str",
@@ -927,13 +928,13 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
- "smallvec",
+ "smallvec 2.0.0",
 ]
 
 [[package]]
 name = "oxc_traverse"
-version = "0.163.0"
-source = "git+https://github.com/baseballyama/oxc?rev=e16018e89ca0885308329d0bd8ce357d0710e413#e16018e89ca0885308329d0bd8ce357d0710e413"
+version = "0.165.0"
+source = "git+https://github.com/baseballyama/oxc?rev=137cc8a114d9163c5befdb6d44130244bb3aa4bf#137cc8a114d9163c5befdb6d44130244bb3aa4bf"
 dependencies = [
  "itoa",
  "oxc_allocator",
@@ -1076,8 +1077,8 @@ dependencies = [
 
 [[package]]
 name = "rsvelte_kernel"
-version = "0.14.0"
-source = "git+https://github.com/baseballyama/rsvelte?rev=741917888318756c423a7439e4f934da4d1c2539#741917888318756c423a7439e4f934da4d1c2539"
+version = "0.16.0"
+source = "git+https://github.com/baseballyama/rsvelte?rev=1702cefd068895537d7f6bfa2bc14baabe2e2991#1702cefd068895537d7f6bfa2bc14baabe2e2991"
 dependencies = [
  "memchr",
  "rayon",
@@ -1088,8 +1089,8 @@ dependencies = [
 
 [[package]]
 name = "rsvelte_markup_syntax"
-version = "0.14.0"
-source = "git+https://github.com/baseballyama/rsvelte?rev=741917888318756c423a7439e4f934da4d1c2539#741917888318756c423a7439e4f934da4d1c2539"
+version = "0.16.0"
+source = "git+https://github.com/baseballyama/rsvelte?rev=1702cefd068895537d7f6bfa2bc14baabe2e2991#1702cefd068895537d7f6bfa2bc14baabe2e2991"
 dependencies = [
  "memchr",
  "rsvelte_kernel",
@@ -1097,8 +1098,8 @@ dependencies = [
 
 [[package]]
 name = "rsvelte_plugin_interface"
-version = "0.14.0"
-source = "git+https://github.com/baseballyama/rsvelte?rev=741917888318756c423a7439e4f934da4d1c2539#741917888318756c423a7439e4f934da4d1c2539"
+version = "0.16.0"
+source = "git+https://github.com/baseballyama/rsvelte?rev=1702cefd068895537d7f6bfa2bc14baabe2e2991#1702cefd068895537d7f6bfa2bc14baabe2e2991"
 dependencies = [
  "rsvelte_kernel",
  "serde",
@@ -1107,8 +1108,8 @@ dependencies = [
 
 [[package]]
 name = "rsvelte_stylesheet_compile"
-version = "0.14.0"
-source = "git+https://github.com/baseballyama/rsvelte?rev=741917888318756c423a7439e4f934da4d1c2539#741917888318756c423a7439e4f934da4d1c2539"
+version = "0.16.0"
+source = "git+https://github.com/baseballyama/rsvelte?rev=1702cefd068895537d7f6bfa2bc14baabe2e2991#1702cefd068895537d7f6bfa2bc14baabe2e2991"
 dependencies = [
  "rsvelte_kernel",
  "rsvelte_stylesheet_semantic",
@@ -1118,17 +1119,18 @@ dependencies = [
 
 [[package]]
 name = "rsvelte_stylesheet_semantic"
-version = "0.14.0"
-source = "git+https://github.com/baseballyama/rsvelte?rev=741917888318756c423a7439e4f934da4d1c2539#741917888318756c423a7439e4f934da4d1c2539"
+version = "0.16.0"
+source = "git+https://github.com/baseballyama/rsvelte?rev=1702cefd068895537d7f6bfa2bc14baabe2e2991#1702cefd068895537d7f6bfa2bc14baabe2e2991"
 dependencies = [
  "rsvelte_kernel",
  "rsvelte_stylesheet_syntax",
+ "rustc-hash",
 ]
 
 [[package]]
 name = "rsvelte_stylesheet_syntax"
-version = "0.14.0"
-source = "git+https://github.com/baseballyama/rsvelte?rev=741917888318756c423a7439e4f934da4d1c2539#741917888318756c423a7439e4f934da4d1c2539"
+version = "0.16.0"
+source = "git+https://github.com/baseballyama/rsvelte?rev=1702cefd068895537d7f6bfa2bc14baabe2e2991#1702cefd068895537d7f6bfa2bc14baabe2e2991"
 dependencies = [
  "rsvelte_kernel",
  "rustc-hash",
@@ -1136,8 +1138,8 @@ dependencies = [
 
 [[package]]
 name = "rsvelte_svelte_compile"
-version = "0.14.0"
-source = "git+https://github.com/baseballyama/rsvelte?rev=741917888318756c423a7439e4f934da4d1c2539#741917888318756c423a7439e4f934da4d1c2539"
+version = "0.16.0"
+source = "git+https://github.com/baseballyama/rsvelte?rev=1702cefd068895537d7f6bfa2bc14baabe2e2991#1702cefd068895537d7f6bfa2bc14baabe2e2991"
 dependencies = [
  "itoa",
  "oxc_allocator",
@@ -1167,8 +1169,8 @@ dependencies = [
 
 [[package]]
 name = "rsvelte_svelte_semantic"
-version = "0.14.0"
-source = "git+https://github.com/baseballyama/rsvelte?rev=741917888318756c423a7439e4f934da4d1c2539#741917888318756c423a7439e4f934da4d1c2539"
+version = "0.16.0"
+source = "git+https://github.com/baseballyama/rsvelte?rev=1702cefd068895537d7f6bfa2bc14baabe2e2991#1702cefd068895537d7f6bfa2bc14baabe2e2991"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -1190,8 +1192,8 @@ dependencies = [
 
 [[package]]
 name = "rsvelte_svelte_syntax"
-version = "0.14.0"
-source = "git+https://github.com/baseballyama/rsvelte?rev=741917888318756c423a7439e4f934da4d1c2539#741917888318756c423a7439e4f934da4d1c2539"
+version = "0.16.0"
+source = "git+https://github.com/baseballyama/rsvelte?rev=1702cefd068895537d7f6bfa2bc14baabe2e2991#1702cefd068895537d7f6bfa2bc14baabe2e2991"
 dependencies = [
  "memchr",
  "oxc_allocator",
@@ -1209,8 +1211,8 @@ dependencies = [
 
 [[package]]
 name = "rsvelte_typescript_compile"
-version = "0.14.0"
-source = "git+https://github.com/baseballyama/rsvelte?rev=741917888318756c423a7439e4f934da4d1c2539#741917888318756c423a7439e4f934da4d1c2539"
+version = "0.16.0"
+source = "git+https://github.com/baseballyama/rsvelte?rev=1702cefd068895537d7f6bfa2bc14baabe2e2991#1702cefd068895537d7f6bfa2bc14baabe2e2991"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -1229,8 +1231,8 @@ dependencies = [
 
 [[package]]
 name = "rsvelte_typescript_semantic"
-version = "0.14.0"
-source = "git+https://github.com/baseballyama/rsvelte?rev=741917888318756c423a7439e4f934da4d1c2539#741917888318756c423a7439e4f934da4d1c2539"
+version = "0.16.0"
+source = "git+https://github.com/baseballyama/rsvelte?rev=1702cefd068895537d7f6bfa2bc14baabe2e2991#1702cefd068895537d7f6bfa2bc14baabe2e2991"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -1245,9 +1247,10 @@ dependencies = [
 
 [[package]]
 name = "rsvelte_typescript_tree"
-version = "0.14.0"
-source = "git+https://github.com/baseballyama/rsvelte?rev=741917888318756c423a7439e4f934da4d1c2539#741917888318756c423a7439e4f934da4d1c2539"
+version = "0.16.0"
+source = "git+https://github.com/baseballyama/rsvelte?rev=1702cefd068895537d7f6bfa2bc14baabe2e2991#1702cefd068895537d7f6bfa2bc14baabe2e2991"
 dependencies = [
+ "memchr",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -1370,8 +1373,14 @@ name = "smallvec"
 version = "1.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
+
+[[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
 dependencies = [
- "serde",
+ "serde_core",
 ]
 
 [[package]]
